@@ -1,0 +1,3560 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HTML ABSENSI – Sistem Absensi & Manajemen Kelas</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
+<script>
+/* ── Custom Modal (pengganti alert, 100% works) ── */
+function showModal(title, msg, icon) {
+  var existing = document.getElementById('ha-modal-overlay');
+  if (existing) existing.remove();
+  var ov = document.createElement('div');
+  ov.id = 'ha-modal-overlay';
+  ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:99999;display:flex;align-items:center;justify-content:center;padding:20px;';
+  ov.innerHTML = '<div style="background:#fff;border-radius:20px;padding:36px 32px;max-width:380px;width:100%;text-align:center;box-shadow:0 24px 64px rgba(0,0,0,.25);animation:modalPop .2s ease;">'
+    + '<div style="font-size:48px;margin-bottom:12px;">' + (icon||'✅') + '</div>'
+    + '<h3 style="font-size:18px;font-weight:800;color:#111827;margin-bottom:8px;">' + title + '</h3>'
+    + '<p style="font-size:14px;color:#6b7280;line-height:1.6;margin-bottom:24px;">' + msg + '</p>'
+    + '<button onclick="document.getElementById(\'ha-modal-overlay\').remove()" style="background:#2563eb;color:white;border:none;border-radius:50px;padding:12px 32px;font-size:14px;font-weight:700;cursor:pointer;width:100%;">OK, Tutup</button>'
+    + '</div>';
+  ov.addEventListener('click', function(e){ if(e.target===ov) ov.remove(); });
+  document.body.appendChild(ov);
+}
+
+/* ── STATE GLOBAL ── */
+var HA = {
+  auth: null, db: null,
+  user: null, userProfile: null,
+  fbReady: false
+};
+
+/* ── FALLBACK sebelum Firebase load ── */
+window.sendChatMsg = function(t,n,r){ console.log('[Chat offline]',n,t); };
+window.recordAttendance = function(id,s,x){ console.log('[Att offline]',id,s,x); };
+
+/* ── UPDATE STATUS UI ── */
+function setFbStatus(txt, color) {
+  var el = document.getElementById('fb-status');
+  if (el) { el.textContent = txt; el.style.color = color; }
+}
+
+/* ── LOAD FIREBASE via compat CDN (paling reliable, no import issues) ── */
+function loadScript(src, cb) {
+  var s = document.createElement('script');
+  s.src = src; s.onload = cb;
+  s.onerror = function(){ console.error('Gagal load:', src); cb(new Error('load fail')); };
+  document.head.appendChild(s);
+}
+
+setFbStatus('⏳ Memuat Firebase...', '#f59e0b');
+
+loadScript('https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js', function(e1) {
+  if (e1 instanceof Error) { setFbStatus('🔴 Gagal load SDK', '#ef4444'); return; }
+  loadScript('https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js', function(e2) {
+    loadScript('https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js', function(e3) {
+      try {
+        if (!firebase.apps.length) {
+          firebase.initializeApp({
+            apiKey: "AIzaSyCSsSPd6LSlPIB-qMVEMQKw7H43P5Padrs",
+            authDomain: "extinsionibt---barcode-system.firebaseapp.com",
+            databaseURL: "https://extinsionibt---barcode-system-default-rtdb.asia-southeast1.firebasedatabase.app",
+            projectId: "extinsionibt---barcode-system",
+            storageBucket: "extinsionibt---barcode-system.firebasestorage.app",
+            messagingSenderId: "293524046809",
+            appId: "1:293524046809:web:0b24b2222c12e58e56cfc8"
+          });
+        }
+        HA.auth = firebase.auth();
+        HA.db   = firebase.database();
+        HA.fbReady = true;
+        setFbStatus('⏳ Menghubungkan...', '#f59e0b');
+        onFirebaseReady();
+      } catch(err) {
+        console.error('Firebase init error:', err);
+        setFbStatus('🔴 Firebase Error: ' + err.message, '#ef4444');
+      }
+    });
+  });
+});
+
+function onFirebaseReady() {
+  /* Auth state listener */
+  HA.auth.onAuthStateChanged(function(user) {
+    if (user) {
+      HA.user = user;
+      setFbStatus('🟢 Firebase Connected', '#10b981');
+      /* Load profil dari DB */
+      HA.db.ref('users/' + user.uid).once('value').then(function(snap) {
+        HA.userProfile = snap.val();
+        updateAuthUI(user);
+        startLiveListeners();
+      });
+    } else {
+      HA.user = null;
+      HA.userProfile = null;
+      setFbStatus('🟡 Belum login', '#f59e0b');
+      updateAuthUI(null);
+    }
+  });
+
+  /* Override sendChatMsg dengan versi Firebase */
+  window.sendChatMsg = function(text, name, role) {
+    if (!HA.db) return;
+    HA.db.ref('groupChat').push({
+      name: name || (HA.userProfile && HA.userProfile.displayName) || 'User',
+      text: text, role: role || 'student',
+      time: new Date().toLocaleTimeString('id-ID',{hour:'2-digit',minute:'2-digit'}),
+      uid: HA.user ? HA.user.uid : 'anon',
+      ts: Date.now()
+    });
+  };
+
+  window.recordAttendance = function(studentId, status, xp) {
+    if (!HA.db) return;
+    HA.db.ref('attendance/' + studentId).set({ status:status, xp:xp, timestamp:Date.now() });
+  };
+}
+
+function startLiveListeners() {
+  if (!HA.db) return;
+  /* Stats */
+  HA.db.ref('stats').on('value', function(snap) {
+    var d = snap.val(); if (!d) return;
+    var map = {totalKelas:'stat-kelas', totalSiswa:'stat-siswa', kehadiran:'stat-kehadiran', xpHariIni:'stat-xp'};
+    Object.keys(map).forEach(function(k) {
+      var el = document.getElementById(map[k]);
+      if (el && d[k] !== undefined) el.textContent = d[k] + (k==='kehadiran'?'%':'');
+    });
+  });
+  /* Chat */
+  HA.db.ref('groupChat').limitToLast(20).on('value', function(snap) {
+    var d = snap.val(); if (!d) return;
+    var msgs = Object.values(d);
+    var c1 = document.getElementById('live-chat-msgs');
+    var c2 = document.getElementById('discord-main-chat');
+    var html = msgs.map(function(m) {
+      var isSelf = HA.user && m.uid === HA.user.uid;
+      return '<div class="chat-msg '+(m.role==='teacher'||isSelf?'student':'teacher')+'">'
+        +'<div class="chat-avatar" style="background:'+(m.role==='teacher'?'#10b981':'#3b82f6')+'">'+(m.name||'U')[0]+'</div>'
+        +'<div class="chat-bubble"><span class="chat-name">'+(m.name||'User')+'</span><p>'+(m.text||'')+'</p>'
+        +'<span class="chat-time">'+(m.time||'')+'</span></div></div>';
+    }).join('');
+    if (c1) { c1.innerHTML = html; }
+    /* Discord UI messages */
+    if (c2) {
+      c2.innerHTML = msgs.map(function(m) {
+        return '<div class="discord-msg"><div class="discord-msg-avatar" style="background:'+(m.role==='teacher'?'#10b981':'#3b82f6')+'">'+(m.name||'U').substring(0,2)+'</div>'
+          +'<div class="discord-msg-body"><div class="discord-msg-header"><span class="discord-msg-name">'+(m.name||'User')+'</span>'
+          +(m.role==='teacher'?'<span class="discord-msg-role">👩‍🏫 Guru</span>':'')
+          +'<span class="discord-msg-time">'+(m.time||'')+'</span></div>'
+          +'<div class="discord-msg-text">'+(m.text||'')+'</div></div></div>';
+      }).join('');
+      c2.scrollTop = c2.scrollHeight;
+    }
+  });
+}
+
+/* ── UPDATE AUTH UI ── */
+function updateAuthUI(user) {
+  var loginBtn = document.getElementById('hero-auth-btn');
+  var userInfo = document.getElementById('hero-user-info');
+  if (!loginBtn || !userInfo) return;
+  if (user) {
+    var profile = HA.userProfile;
+    var name = (profile && profile.displayName) || user.email || 'User';
+    loginBtn.style.display = 'none';
+    userInfo.style.display = 'flex';
+    userInfo.innerHTML = '<div style="display:flex;align-items:center;gap:10px;background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.2);border-radius:50px;padding:8px 16px;">'
+      +'<div style="width:28px;height:28px;border-radius:50%;background:linear-gradient(135deg,#3b82f6,#6366f1);display:flex;align-items:center;justify-content:center;color:white;font-weight:700;font-size:11px;">'+name[0].toUpperCase()+'</div>'
+      +'<span style="color:white;font-size:13px;font-weight:600;">'+name+'</span>'
+      +'<button onclick="doLogout()" style="background:rgba(255,255,255,.15);border:1px solid rgba(255,255,255,.2);color:white;border-radius:50px;padding:4px 12px;font-size:11px;font-weight:600;cursor:pointer;">Keluar</button>'
+      +'</div>';
+  } else {
+    loginBtn.style.display = 'flex';
+    userInfo.style.display = 'none';
+  }
+}
+
+/* ── AUTH ACTIONS ── */
+function doLogout() {
+  if (!HA.auth) return;
+  HA.auth.signOut().then(function() {
+    showModal('Sampai Jumpa! 👋', 'Kamu berhasil keluar dari HTML ABSENSI.', '👋');
+  });
+}
+
+function showAuthModal(tab) {
+  if (document.getElementById('auth-modal-overlay')) return;
+  var ov = document.createElement('div');
+  ov.id = 'auth-modal-overlay';
+  ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:99999;display:flex;align-items:center;justify-content:center;padding:20px;backdrop-filter:blur(4px);';
+
+  ov.innerHTML = `
+  <div style="background:#fff;border-radius:24px;padding:0;max-width:420px;width:100%;box-shadow:0 32px 80px rgba(0,0,0,.3);overflow:hidden;animation:modalPop .25s ease;">
+    <!-- Header -->
+    <div style="background:linear-gradient(135deg,#1e3a8a,#2563eb);padding:28px 32px 24px;text-align:center;">
+      <div style="font-size:36px;margin-bottom:8px;">🎓</div>
+      <div style="font-size:20px;font-weight:900;color:white;letter-spacing:-0.5px;">HTML ABSENSI</div>
+      <div style="font-size:12px;color:rgba(255,255,255,.6);margin-top:4px;">Sistem Absensi & Manajemen Kelas</div>
+    </div>
+    <!-- Tabs -->
+    <div style="display:flex;border-bottom:1px solid #e5e7eb;">
+      <button id="tab-login" onclick="switchAuthTab('login')" style="flex:1;padding:14px;font-size:13px;font-weight:700;border:none;cursor:pointer;background:#eff6ff;color:#2563eb;border-bottom:2px solid #2563eb;">🔐 Masuk</button>
+      <button id="tab-signup" onclick="switchAuthTab('signup')" style="flex:1;padding:14px;font-size:13px;font-weight:700;border:none;cursor:pointer;background:white;color:#6b7280;border-bottom:2px solid transparent;">📝 Daftar</button>
+    </div>
+    <!-- Form area -->
+    <div id="auth-form-area" style="padding:28px 32px 24px;"></div>
+    <!-- Error -->
+    <div id="auth-error" style="margin:0 32px 16px;padding:10px 14px;background:#fef2f2;border:1px solid #fecaca;border-radius:10px;color:#991b1b;font-size:13px;display:none;"></div>
+    <!-- Footer -->
+    <div style="padding:0 32px 24px;text-align:center;">
+      <button onclick="document.getElementById('auth-modal-overlay').remove()" style="font-size:12px;color:#9ca3af;background:none;border:none;cursor:pointer;">✕ Tutup</button>
+    </div>
+  </div>`;
+
+  document.body.appendChild(ov);
+  ov.addEventListener('click', function(e){ if(e.target===ov) ov.remove(); });
+  switchAuthTab(tab || 'login');
+}
+
+function switchAuthTab(tab) {
+  var loginTab  = document.getElementById('tab-login');
+  var signupTab = document.getElementById('tab-signup');
+  var area      = document.getElementById('auth-form-area');
+  if (!area) return;
+
+  var activeStyle   = 'flex:1;padding:14px;font-size:13px;font-weight:700;border:none;cursor:pointer;background:#eff6ff;color:#2563eb;border-bottom:2px solid #2563eb;';
+  var inactiveStyle = 'flex:1;padding:14px;font-size:13px;font-weight:700;border:none;cursor:pointer;background:white;color:#6b7280;border-bottom:2px solid transparent;';
+
+  var inp = 'width:100%;padding:12px 16px;border:1.5px solid #e5e7eb;border-radius:12px;font-size:14px;font-family:Inter,sans-serif;outline:none;transition:border .2s;box-sizing:border-box;margin-bottom:12px;display:block;';
+  var btn = 'width:100%;padding:14px;background:linear-gradient(135deg,#2563eb,#6366f1);color:white;border:none;border-radius:12px;font-size:15px;font-weight:700;cursor:pointer;margin-top:4px;font-family:Inter,sans-serif;';
+
+  if (tab === 'login') {
+    loginTab.style.cssText  = activeStyle;
+    signupTab.style.cssText = inactiveStyle;
+    area.innerHTML = `
+      <div style="margin-bottom:16px;">
+        <label style="font-size:12px;font-weight:700;color:#374151;display:block;margin-bottom:6px;">Email</label>
+        <input id="login-email" type="email" placeholder="email@sekolah.com" style="${inp}" onfocus="this.style.borderColor='#2563eb'" onblur="this.style.borderColor='#e5e7eb'">
+      </div>
+      <div style="margin-bottom:20px;">
+        <label style="font-size:12px;font-weight:700;color:#374151;display:block;margin-bottom:6px;">Password</label>
+        <input id="login-pass" type="password" placeholder="••••••••" style="${inp}" onfocus="this.style.borderColor='#2563eb'" onblur="this.style.borderColor='#e5e7eb'" onkeydown="if(event.key==='Enter')doLogin()">
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;">
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:#6b7280;cursor:pointer;"><input type="checkbox" style="width:14px;height:14px;"> Ingat saya</label>
+        <span style="font-size:12px;color:#2563eb;cursor:pointer;font-weight:600;">Lupa password?</span>
+      </div>
+      <button onclick="doLogin()" style="${btn}">🔐 Masuk Sekarang</button>
+      <p style="text-align:center;margin-top:16px;font-size:13px;color:#6b7280;">Belum punya akun? <span onclick="switchAuthTab('signup')" style="color:#2563eb;font-weight:700;cursor:pointer;">Daftar gratis →</span></p>`;
+  } else {
+    loginTab.style.cssText  = inactiveStyle;
+    signupTab.style.cssText = activeStyle;
+    area.innerHTML = `
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:4px;">
+        <div>
+          <label style="font-size:12px;font-weight:700;color:#374151;display:block;margin-bottom:6px;">Nama Lengkap</label>
+          <input id="su-name" type="text" placeholder="Nama kamu" style="${inp}" onfocus="this.style.borderColor='#2563eb'" onblur="this.style.borderColor='#e5e7eb'">
+        </div>
+        <div>
+          <label style="font-size:12px;font-weight:700;color:#374151;display:block;margin-bottom:6px;">Role</label>
+          <select id="su-role" style="${inp}padding:11px 16px;background:white;">
+            <option value="student">🎓 Siswa</option>
+            <option value="teacher">👩‍🏫 Guru</option>
+            <option value="admin">⚙️ Admin</option>
+          </select>
+        </div>
+      </div>
+      <div style="margin-bottom:4px;">
+        <label style="font-size:12px;font-weight:700;color:#374151;display:block;margin-bottom:6px;">Email</label>
+        <input id="su-email" type="email" placeholder="email@sekolah.com" style="${inp}" onfocus="this.style.borderColor='#2563eb'" onblur="this.style.borderColor='#e5e7eb'">
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:4px;">
+        <div>
+          <label style="font-size:12px;font-weight:700;color:#374151;display:block;margin-bottom:6px;">Password</label>
+          <input id="su-pass" type="password" placeholder="Min. 6 karakter" style="${inp}" onfocus="this.style.borderColor='#2563eb'" onblur="this.style.borderColor='#e5e7eb'">
+        </div>
+        <div>
+          <label style="font-size:12px;font-weight:700;color:#374151;display:block;margin-bottom:6px;">Konfirmasi</label>
+          <input id="su-pass2" type="password" placeholder="Ulangi password" style="${inp}" onfocus="this.style.borderColor='#2563eb'" onblur="this.style.borderColor='#e5e7eb'" onkeydown="if(event.key==='Enter')doSignup()">
+        </div>
+      </div>
+      <button onclick="doSignup()" style="${btn}margin-top:8px;">🚀 Buat Akun Gratis</button>
+      <p style="text-align:center;margin-top:16px;font-size:13px;color:#6b7280;">Sudah punya akun? <span onclick="switchAuthTab('login')" style="color:#2563eb;font-weight:700;cursor:pointer;">Masuk →</span></p>`;
+  }
+  var errEl = document.getElementById('auth-error');
+  if (errEl) errEl.style.display = 'none';
+}
+
+function showAuthError(msg) {
+  var el = document.getElementById('auth-error');
+  if (el) { el.textContent = '⚠️ ' + msg; el.style.display = 'block'; }
+}
+
+function setAuthLoading(loading) {
+  var btns = document.querySelectorAll('#auth-form-area button');
+  btns.forEach(function(b){
+    b.disabled = loading;
+    if (loading) { b.dataset.orig = b.textContent; b.textContent = '⏳ Memproses...'; }
+    else if (b.dataset.orig) b.textContent = b.dataset.orig;
+  });
+}
+
+function getFirebaseErrorMsg(code) {
+  var map = {
+    'auth/email-already-in-use':    'Email sudah terdaftar. Coba masuk.',
+    'auth/invalid-email':           'Format email tidak valid.',
+    'auth/weak-password':           'Password minimal 6 karakter.',
+    'auth/user-not-found':          'Akun tidak ditemukan.',
+    'auth/wrong-password':          'Password salah.',
+    'auth/invalid-credential':      'Email atau password salah.',
+    'auth/too-many-requests':       'Terlalu banyak percobaan. Coba lagi nanti.',
+    'auth/network-request-failed':  'Tidak ada koneksi internet.',
+  };
+  return map[code] || 'Terjadi kesalahan: ' + code;
+}
+
+/* ══════════════════════════════════════════════════
+   OTP SYSTEM — EmailJS Integration
+   Service ID  : service_bnf24f8
+   Template ID : template_kam9mi8
+   ══════════════════════════════════════════════════ */
+
+var OTP_STATE = {
+  code: null,       /* 6-digit OTP */
+  expiresAt: null,  /* timestamp ms */
+  email: null,
+  name: null,
+  role: null,
+  password: null,
+  type: null        /* 'signup' | 'login' */
+};
+
+/* Load EmailJS SDK */
+(function(){
+  var s = document.createElement('script');
+  s.src = 'https://cdn.jsdelivr.net/npm/@emailjs/browser@4/dist/email.min.js';
+  s.onload = function(){ emailjs.init('5WffWstn-9M5FLOPI'); };
+  document.head.appendChild(s);
+})();
+
+/* Generate 6-digit OTP */
+function generateOTP() {
+  return String(Math.floor(100000 + Math.random() * 900000));
+}
+
+/* Format waktu expired → "HH:MM WIB" */
+function formatExpireTime(ts) {
+  var d = new Date(ts);
+  return d.toLocaleTimeString('id-ID', {hour:'2-digit', minute:'2-digit'}) + ' WIB';
+}
+
+/* Cek apakah email sudah terdaftar di Firebase Auth
+   Cara: coba fetchSignInMethodsForEmail — kalau ada method → sudah terdaftar */
+function checkEmailExists(email, cb) {
+  if (!HA.auth) { cb(false); return; }
+  HA.auth.fetchSignInMethodsForEmail(email)
+    .then(function(methods) { cb(methods && methods.length > 0); })
+    .catch(function()       { cb(false); });
+}
+
+/* Kirim OTP via EmailJS */
+function sendOTPEmail(toEmail, toName, otpCode, expiresAt, onSuccess, onError) {
+  var expireStr = formatExpireTime(expiresAt);
+  var params = {
+    to_email:  toEmail,
+    to_name:   toName,
+    passcode:  otpCode,
+    time:      expireStr,
+    app_name:  'HTML ABSENSI',
+    app_url:   window.location.href
+  };
+  emailjs.send('service_bnf24f8', 'template_kam9mi8', params)
+    .then(function(res) { onSuccess(res); })
+    .catch(function(err){ onError(err);   });
+}
+
+/* ── Tampilkan form OTP input ── */
+function showOTPForm(email, name) {
+  var area  = document.getElementById('auth-form-area');
+  var errEl = document.getElementById('auth-error');
+  if (!area) return;
+  if (errEl) errEl.style.display = 'none';
+
+  var maskedEmail = email.replace(/(.{2})(.*)(@.*)/, function(_, a, b, c) {
+    return a + b.replace(/./g, '•') + c;
+  });
+  var expStr = formatExpireTime(OTP_STATE.expiresAt);
+
+  var btn = 'width:100%;padding:14px;background:linear-gradient(135deg,#2563eb,#6366f1);color:white;border:none;border-radius:12px;font-size:15px;font-weight:700;cursor:pointer;font-family:Inter,sans-serif;';
+
+  area.innerHTML = `
+    <div style="text-align:center;margin-bottom:24px;">
+      <div style="width:64px;height:64px;background:linear-gradient(135deg,#eff6ff,#dbeafe);border-radius:50%;margin:0 auto 12px;display:flex;align-items:center;justify-content:center;font-size:28px;">📨</div>
+      <div style="font-size:15px;font-weight:800;color:#111827;margin-bottom:6px;">Cek Email Kamu</div>
+      <div style="font-size:13px;color:#6b7280;line-height:1.6;">Kode OTP 6 digit sudah dikirim ke<br><b style="color:#2563eb;">${maskedEmail}</b></div>
+      <div style="font-size:11px;color:#9ca3af;margin-top:6px;">⏱ Berlaku sampai pukul <b>${expStr}</b></div>
+    </div>
+
+    <div style="margin-bottom:20px;">
+      <label style="font-size:12px;font-weight:700;color:#374151;display:block;margin-bottom:10px;text-align:center;letter-spacing:.5px;">MASUKKAN KODE OTP</label>
+      <div id="otp-boxes" style="display:flex;gap:8px;justify-content:center;">
+        ${[0,1,2,3,4,5].map(function(i){
+          return '<input id="otp-d'+i+'" type="text" inputmode="numeric" maxlength="1" '
+            +'style="width:48px;height:56px;text-align:center;font-size:22px;font-weight:900;'
+            +'border:2px solid #e5e7eb;border-radius:12px;outline:none;font-family:Inter,sans-serif;'
+            +'color:#111827;transition:all .2s;background:#f9fafb;" '
+            +'oninput="otpBoxInput(this,'+i+')" onkeydown="otpBoxKeydown(event,'+i+')" '
+            +'onfocus="this.style.borderColor=\'#2563eb\';this.style.background=\'#eff6ff\'" '
+            +'onblur="this.style.borderColor=\'#e5e7eb\';this.style.background=\'#f9fafb\'">';
+        }).join('')}
+      </div>
+    </div>
+
+    <button onclick="verifyOTP()" style="${btn}">✅ Verifikasi OTP</button>
+
+    <div style="text-align:center;margin-top:16px;display:flex;align-items:center;justify-content:center;gap:16px;flex-wrap:wrap;">
+      <span id="resend-timer" style="font-size:12px;color:#9ca3af;"></span>
+      <button id="resend-btn" onclick="resendOTP()" disabled style="font-size:12px;color:#2563eb;background:none;border:none;cursor:pointer;font-weight:700;font-family:Inter,sans-serif;opacity:.4;">Kirim Ulang</button>
+      <span style="font-size:12px;color:#9ca3af;">•</span>
+      <button onclick="switchAuthTab(OTP_STATE.type==='signup'?'signup':'login')" style="font-size:12px;color:#6b7280;background:none;border:none;cursor:pointer;font-family:Inter,sans-serif;">← Ganti Email</button>
+    </div>`;
+
+  /* Auto focus box pertama */
+  setTimeout(function(){ var d = document.getElementById('otp-d0'); if(d) d.focus(); }, 100);
+
+  /* Countdown timer 60 detik sebelum boleh resend */
+  startResendTimer(60);
+}
+
+/* ── OTP box navigation ── */
+function otpBoxInput(el, idx) {
+  var val = el.value.replace(/\D/g,'');
+  el.value = val.slice(-1);
+  if (val && idx < 5) {
+    var next = document.getElementById('otp-d' + (idx+1));
+    if (next) next.focus();
+  }
+  /* Auto verify saat semua terisi */
+  var full = getOTPValue();
+  if (full.length === 6) { setTimeout(verifyOTP, 200); }
+}
+
+function otpBoxKeydown(e, idx) {
+  if (e.key === 'Backspace') {
+    var cur = document.getElementById('otp-d' + idx);
+    if (cur && !cur.value && idx > 0) {
+      var prev = document.getElementById('otp-d' + (idx-1));
+      if (prev) { prev.value = ''; prev.focus(); }
+    }
+  }
+  if (e.key === 'Enter') verifyOTP();
+}
+
+function getOTPValue() {
+  var s = '';
+  for (var i=0;i<6;i++) {
+    var d = document.getElementById('otp-d'+i);
+    s += d ? (d.value || '') : '';
+  }
+  return s;
+}
+
+/* ── Countdown timer ── */
+function startResendTimer(secs) {
+  var timerEl  = document.getElementById('resend-timer');
+  var resendEl = document.getElementById('resend-btn');
+  var remaining = secs;
+  var iv = setInterval(function() {
+    remaining--;
+    if (!document.getElementById('resend-timer')) { clearInterval(iv); return; }
+    if (remaining > 0) {
+      if (timerEl) timerEl.textContent = remaining + 'd lagi';
+    } else {
+      clearInterval(iv);
+      if (timerEl)  timerEl.textContent = '';
+      if (resendEl) { resendEl.disabled = false; resendEl.style.opacity = '1'; }
+    }
+  }, 1000);
+}
+
+/* ── Resend OTP ── */
+function resendOTP() {
+  var resendEl = document.getElementById('resend-btn');
+  if (resendEl) { resendEl.disabled = true; resendEl.style.opacity = '.4'; }
+  /* Generate OTP baru */
+  OTP_STATE.code      = generateOTP();
+  OTP_STATE.expiresAt = Date.now() + 15 * 60 * 1000;
+  sendOTPEmail(
+    OTP_STATE.email, OTP_STATE.name, OTP_STATE.code, OTP_STATE.expiresAt,
+    function() {
+      showModal('OTP Baru Terkirim! 📨',
+        'Kode baru sudah dikirim ke <b>' + OTP_STATE.email + '</b>. Berlaku 15 menit.', '✅');
+      startResendTimer(60);
+    },
+    function(err) {
+      showAuthError('Gagal kirim ulang OTP: ' + (err.text || err.message || JSON.stringify(err)));
+      if (resendEl) { resendEl.disabled = false; resendEl.style.opacity = '1'; }
+    }
+  );
+}
+
+/* ── Verifikasi OTP ── */
+function verifyOTP() {
+  var entered = getOTPValue();
+  if (entered.length < 6) { showAuthError('Masukkan 6 digit kode OTP.'); return; }
+
+  /* Cek expired */
+  if (Date.now() > OTP_STATE.expiresAt) {
+    showAuthError('Kode OTP sudah kedaluwarsa. Klik "Kirim Ulang".');
+    /* Highlight semua box merah */
+    for(var i=0;i<6;i++){var d=document.getElementById('otp-d'+i);if(d)d.style.borderColor='#ef4444';}
+    return;
+  }
+
+  if (entered !== OTP_STATE.code) {
+    showAuthError('Kode OTP salah. Silakan periksa kembali email kamu.');
+    for(var i=0;i<6;i++){var d=document.getElementById('otp-d'+i);if(d){d.style.borderColor='#ef4444';d.style.animation='shake .3s ease';}}
+    setTimeout(function(){for(var i=0;i<6;i++){var d=document.getElementById('otp-d'+i);if(d){d.style.borderColor='#e5e7eb';d.style.animation='';d.value='';}}
+      var first=document.getElementById('otp-d0');if(first)first.focus();},600);
+    return;
+  }
+
+  /* OTP benar — highlight hijau */
+  for(var i=0;i<6;i++){var d=document.getElementById('otp-d'+i);if(d)d.style.borderColor='#10b981';}
+
+  setAuthLoading(true);
+
+  if (OTP_STATE.type === 'signup') {
+    /* Buat akun Firebase */
+    HA.auth.createUserWithEmailAndPassword(OTP_STATE.email, OTP_STATE.password)
+      .then(function(cred) {
+        var uid = cred.user.uid;
+        return HA.db.ref('users/' + uid).set({
+          displayName: OTP_STATE.name,
+          email:       OTP_STATE.email,
+          role:        OTP_STATE.role,
+          xp: 0, level: 'Amatir',
+          joinedAt: Date.now(), uid: uid,
+          emailVerified: true
+        }).then(function() {
+          return cred.user.updateProfile({ displayName: OTP_STATE.name });
+        });
+      })
+      .then(function() {
+        var ov = document.getElementById('auth-modal-overlay');
+        if (ov) ov.remove();
+        showModal('Akun Berhasil Dibuat! 🎉',
+          'Selamat datang <b>' + OTP_STATE.name + '</b>! Email kamu sudah terverifikasi. Selamat belajar!', '🎓');
+        OTP_STATE = {code:null,expiresAt:null,email:null,name:null,role:null,password:null,type:null};
+      })
+      .catch(function(err) {
+        setAuthLoading(false);
+        showAuthError(getFirebaseErrorMsg(err.code));
+      });
+  } else {
+    /* Login */
+    HA.auth.signInWithEmailAndPassword(OTP_STATE.email, OTP_STATE.password)
+      .then(function(cred) {
+        var ov = document.getElementById('auth-modal-overlay');
+        if (ov) ov.remove();
+        showModal('Selamat Datang Kembali! 👋',
+          'Halo <b>' + (cred.user.displayName || OTP_STATE.email) + '</b>, kamu berhasil masuk!', '✅');
+        OTP_STATE = {code:null,expiresAt:null,email:null,name:null,role:null,password:null,type:null};
+      })
+      .catch(function(err) {
+        setAuthLoading(false);
+        showAuthError(getFirebaseErrorMsg(err.code));
+      });
+  }
+}
+
+function doSignup() {
+  if (!HA.auth || !HA.db) {
+    showAuthError('Firebase belum siap. Tunggu sebentar lalu coba lagi.'); return;
+  }
+  var name  = (document.getElementById('su-name')  || {}).value || '';
+  var role  = (document.getElementById('su-role')  || {}).value || 'student';
+  var email = (document.getElementById('su-email') || {}).value || '';
+  var pass  = (document.getElementById('su-pass')  || {}).value || '';
+  var pass2 = (document.getElementById('su-pass2') || {}).value || '';
+
+  if (!name.trim())    { showAuthError('Nama lengkap wajib diisi.'); return; }
+  if (!email.trim())   { showAuthError('Email wajib diisi.'); return; }
+  if (pass.length < 6) { showAuthError('Password minimal 6 karakter.'); return; }
+  if (pass !== pass2)  { showAuthError('Konfirmasi password tidak cocok.'); return; }
+
+  setAuthLoading(true);
+
+  /* Cek apakah email sudah terdaftar */
+  checkEmailExists(email, function(exists) {
+    if (exists) {
+      setAuthLoading(false);
+      showAuthError('Email ini sudah terdaftar. Silakan masuk menggunakan akun yang ada.');
+      return;
+    }
+
+    /* Email belum terdaftar → generate OTP & kirim */
+    var otp     = generateOTP();
+    var expires = Date.now() + 15 * 60 * 1000;
+
+    OTP_STATE.code      = otp;
+    OTP_STATE.expiresAt = expires;
+    OTP_STATE.email     = email;
+    OTP_STATE.name      = name;
+    OTP_STATE.role      = role;
+    OTP_STATE.password  = pass;
+    OTP_STATE.type      = 'signup';
+
+    sendOTPEmail(email, name, otp, expires,
+      function() {
+        setAuthLoading(false);
+        showOTPForm(email, name);
+      },
+      function(err) {
+        setAuthLoading(false);
+        console.error('EmailJS error:', err);
+        showAuthError('Gagal kirim OTP: ' + (err.text || err.message || 'Periksa koneksi internet.'));
+      }
+    );
+  });
+}
+
+function doLogin() {
+  if (!HA.auth) {
+    showAuthError('Firebase belum siap. Tunggu sebentar lalu coba lagi.'); return;
+  }
+  var email = (document.getElementById('login-email') || {}).value || '';
+  var pass  = (document.getElementById('login-pass')  || {}).value || '';
+  if (!email) { showAuthError('Email wajib diisi.'); return; }
+  if (!pass)  { showAuthError('Password wajib diisi.'); return; }
+
+  setAuthLoading(true);
+
+  /* Cek dulu apakah email terdaftar */
+  checkEmailExists(email, function(exists) {
+    if (!exists) {
+      setAuthLoading(false);
+      showAuthError('Email belum terdaftar. Silakan daftar terlebih dahulu.');
+      return;
+    }
+
+    /* Email terdaftar → generate OTP & kirim sebelum login */
+    var otp     = generateOTP();
+    var expires = Date.now() + 15 * 60 * 1000;
+
+    OTP_STATE.code      = otp;
+    OTP_STATE.expiresAt = expires;
+    OTP_STATE.email     = email;
+    OTP_STATE.name      = 'Pengguna';
+    OTP_STATE.password  = pass;
+    OTP_STATE.type      = 'login';
+
+    /* Ambil nama dari DB dulu */
+    HA.auth.fetchSignInMethodsForEmail(email).then(function() {
+      return HA.db.ref('users').orderByChild('email').equalTo(email).once('value');
+    }).then(function(snap) {
+      var d = snap.val();
+      if (d) {
+        var profile = Object.values(d)[0];
+        OTP_STATE.name = profile.displayName || 'Pengguna';
+      }
+      sendOTPEmail(email, OTP_STATE.name, otp, expires,
+        function() {
+          setAuthLoading(false);
+          showOTPForm(email, OTP_STATE.name);
+        },
+        function(err) {
+          setAuthLoading(false);
+          console.error('EmailJS error:', err);
+          showAuthError('Gagal kirim OTP: ' + (err.text || err.message || 'Periksa koneksi internet.'));
+        }
+      );
+    }).catch(function() {
+      /* Fallback: kirim OTP tanpa nama */
+      sendOTPEmail(email, 'Pengguna', otp, expires,
+        function() { setAuthLoading(false); showOTPForm(email, 'Pengguna'); },
+        function(err) { setAuthLoading(false); showAuthError('Gagal kirim OTP.'); }
+      );
+    });
+  });
+}
+</script>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  
+  :root {
+    --blue-50: #eff6ff;
+    --blue-100: #dbeafe;
+    --blue-200: #bfdbfe;
+    --blue-400: #60a5fa;
+    --blue-500: #3b82f6;
+    --blue-600: #2563eb;
+    --blue-700: #1d4ed8;
+    --blue-800: #1e40af;
+    --blue-900: #1e3a8a;
+    --indigo-500: #6366f1;
+    --purple-500: #8b5cf6;
+    --pink-500: #ec4899;
+    --emerald-400: #34d399;
+    --emerald-500: #10b981;
+    --amber-400: #fbbf24;
+    --amber-500: #f59e0b;
+    --red-400: #f87171;
+    --red-500: #ef4444;
+    --orange-400: #fb923c;
+    --gray-50: #f9fafb;
+    --gray-100: #f3f4f6;
+    --gray-200: #e5e7eb;
+    --gray-300: #d1d5db;
+    --gray-400: #9ca3af;
+    --gray-500: #6b7280;
+    --gray-600: #4b5563;
+    --gray-700: #374151;
+    --gray-800: #1f2937;
+    --gray-900: #111827;
+    --white: #ffffff;
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 16px;
+    --radius-xl: 20px;
+    --radius-2xl: 24px;
+    --radius-full: 9999px;
+    --shadow-sm: 0 1px 2px rgba(0,0,0,.05);
+    --shadow-md: 0 4px 16px rgba(0,0,0,.07);
+    --shadow-lg: 0 8px 32px rgba(0,0,0,.09);
+    --shadow-xl: 0 16px 48px rgba(0,0,0,.12);
+    --shadow-blue: 0 8px 32px rgba(59,130,246,.18);
+  }
+
+  html { scroll-behavior: smooth; }
+  
+  body {
+    font-family: 'Inter', -apple-system, sans-serif;
+    background: #f0f4ff;
+    color: var(--gray-900);
+    overflow-x: hidden;
+    font-size: 14px;
+    line-height: 1.6;
+  }
+
+  /* ── HERO SECTION ── */
+  .hero {
+    background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 40%, #1d4ed8 70%, #2563eb 100%);
+    min-height: 100vh;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    align-items: center;
+    padding: 80px 72px;
+    gap: 80px;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .hero::before {
+    content: '';
+    position: absolute;
+    width: 800px; height: 800px;
+    background: radial-gradient(circle, rgba(99,102,241,.18) 0%, transparent 70%);
+    top: -200px; right: -200px;
+    pointer-events: none;
+  }
+
+  .hero::after {
+    content: '';
+    position: absolute;
+    width: 600px; height: 600px;
+    background: radial-gradient(circle, rgba(16,185,129,.12) 0%, transparent 70%);
+    bottom: -150px; left: -100px;
+    pointer-events: none;
+  }
+
+  .hero-left { position: relative; z-index: 1; }
+
+  .hero-badge {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: rgba(99,102,241,.2);
+    border: 1px solid rgba(99,102,241,.4);
+    border-radius: var(--radius-full);
+    padding: 6px 16px;
+    color: #a5b4fc;
+    font-size: 13px; font-weight: 500;
+    margin-bottom: 28px;
+    backdrop-filter: blur(8px);
+  }
+
+  .hero-badge-dot { width: 6px; height: 6px; background: #818cf8; border-radius: 50%; }
+
+  .hero-title {
+    font-size: clamp(52px, 6vw, 80px);
+    font-weight: 900;
+    line-height: 1;
+    letter-spacing: -2px;
+    color: var(--white);
+    margin-bottom: 8px;
+  }
+
+  .hero-title span {
+    background: linear-gradient(90deg, #60a5fa, #a5b4fc, #34d399);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+
+  .hero-subtitle {
+    font-size: 18px;
+    color: rgba(255,255,255,.65);
+    font-weight: 400;
+    margin-bottom: 32px;
+    line-height: 1.5;
+    max-width: 420px;
+  }
+
+  .hero-subtitle strong { color: rgba(255,255,255,.9); font-weight: 600; }
+
+  .hero-features {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-bottom: 40px;
+  }
+
+  .hero-feature {
+    display: flex; align-items: center; gap: 10px;
+    background: rgba(255,255,255,.06);
+    border: 1px solid rgba(255,255,255,.1);
+    border-radius: var(--radius-md);
+    padding: 10px 14px;
+    backdrop-filter: blur(8px);
+    transition: background .2s;
+  }
+
+  .hero-feature:hover { background: rgba(255,255,255,.1); }
+
+  .hero-feature-icon {
+    width: 32px; height: 32px;
+    background: linear-gradient(135deg, var(--blue-600), var(--indigo-500));
+    border-radius: var(--radius-sm);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 15px;
+    flex-shrink: 0;
+  }
+
+  .hero-feature-text { font-size: 13px; color: rgba(255,255,255,.8); font-weight: 500; }
+
+  .hero-buttons { display: flex; gap: 12px; flex-wrap: wrap; }
+
+  .btn-primary {
+    background: var(--blue-500);
+    color: white;
+    border: none; border-radius: var(--radius-full);
+    padding: 13px 28px;
+    font-size: 14px; font-weight: 600;
+    cursor: pointer;
+    box-shadow: 0 4px 20px rgba(59,130,246,.4);
+    transition: all .2s;
+    text-decoration: none;
+    display: inline-flex; align-items: center; gap: 8px;
+  }
+
+  .btn-primary:hover { background: var(--blue-600); transform: translateY(-1px); box-shadow: 0 6px 24px rgba(59,130,246,.5); }
+
+  .btn-secondary {
+    background: rgba(255,255,255,.1);
+    color: white;
+    border: 1px solid rgba(255,255,255,.2);
+    border-radius: var(--radius-full);
+    padding: 13px 28px;
+    font-size: 14px; font-weight: 600;
+    cursor: pointer;
+    backdrop-filter: blur(8px);
+    transition: all .2s;
+    text-decoration: none;
+    display: inline-flex; align-items: center; gap: 8px;
+  }
+
+  .btn-secondary:hover { background: rgba(255,255,255,.15); }
+
+  .hero-fb-status {
+    margin-top: 20px;
+    font-size: 12px;
+    color: rgba(255,255,255,.4);
+    display: flex; align-items: center; gap: 8px;
+  }
+
+  #fb-status { transition: color .3s; }
+
+  /* ── MACBOOK MOCKUP ── */
+  .macbook-wrap { position: relative; z-index: 1; display: flex; justify-content: center; }
+
+  .macbook {
+    width: 100%;
+    max-width: 640px;
+    position: relative;
+  }
+
+  .macbook-screen {
+    background: #0d1117;
+    border-radius: 20px 20px 0 0;
+    padding: 8px;
+    box-shadow: 0 0 0 1px rgba(255,255,255,.12), var(--shadow-xl);
+    position: relative;
+  }
+
+  .macbook-notch {
+    width: 120px; height: 22px;
+    background: #0d1117;
+    border-radius: 0 0 16px 16px;
+    margin: 0 auto;
+    position: relative;
+    z-index: 10;
+  }
+
+  .macbook-inner {
+    background: var(--gray-50);
+    border-radius: 14px;
+    overflow: hidden;
+    height: 420px;
+    display: flex;
+  }
+
+  .macbook-base {
+    height: 22px;
+    background: linear-gradient(180deg, #c8c8c8 0%, #a0a0a0 100%);
+    border-radius: 0 0 4px 4px;
+  }
+
+  .macbook-foot {
+    height: 8px;
+    background: linear-gradient(180deg, #8a8a8a 0%, #707070 100%);
+    border-radius: 0 0 8px 8px;
+    margin: 0 48px;
+  }
+
+  /* ── SIDEBAR ── */
+  .app-sidebar {
+    width: 180px; flex-shrink: 0;
+    background: var(--gray-900);
+    display: flex; flex-direction: column;
+    padding: 16px 0;
+    overflow: hidden;
+  }
+
+  .sidebar-logo {
+    padding: 0 16px 16px;
+    border-bottom: 1px solid rgba(255,255,255,.08);
+    margin-bottom: 12px;
+  }
+
+  .sidebar-logo-text {
+    font-size: 11px; font-weight: 800; letter-spacing: 1px;
+    color: var(--white);
+    line-height: 1.2;
+  }
+
+  .sidebar-logo-sub { font-size: 8px; color: rgba(255,255,255,.4); font-weight: 400; }
+
+  .sidebar-section-label {
+    font-size: 8px; font-weight: 700; letter-spacing: 1.5px;
+    color: rgba(255,255,255,.3);
+    padding: 0 16px;
+    margin: 8px 0 4px;
+    text-transform: uppercase;
+  }
+
+  .sidebar-item {
+    display: flex; align-items: center; gap: 8px;
+    padding: 7px 16px;
+    color: rgba(255,255,255,.55);
+    font-size: 11px; font-weight: 500;
+    cursor: pointer;
+    border-radius: 0;
+    transition: all .15s;
+    border-left: 2px solid transparent;
+  }
+
+  .sidebar-item:hover { color: white; background: rgba(255,255,255,.05); }
+  .sidebar-item.active { color: white; background: rgba(59,130,246,.15); border-left-color: var(--blue-500); }
+
+  .sidebar-item-icon { font-size: 13px; width: 16px; text-align: center; }
+
+  .sidebar-school {
+    margin: 12px 10px 8px;
+    background: rgba(255,255,255,.06);
+    border: 1px solid rgba(255,255,255,.1);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+  }
+
+  .sidebar-school-name { font-size: 9px; font-weight: 600; color: rgba(255,255,255,.8); }
+  .sidebar-school-sub { font-size: 8px; color: rgba(255,255,255,.35); }
+
+  .sidebar-btn {
+    margin: 8px 10px 0;
+    background: var(--blue-600);
+    color: white;
+    border: none; border-radius: var(--radius-sm);
+    padding: 7px 12px;
+    font-size: 10px; font-weight: 600;
+    cursor: pointer;
+    display: flex; align-items: center; gap: 6px;
+    width: calc(100% - 20px);
+  }
+
+  /* ── DASHBOARD MAIN ── */
+  .app-main {
+    flex: 1;
+    overflow-y: auto;
+    padding: 14px;
+    display: flex; flex-direction: column; gap: 12px;
+    background: var(--gray-50);
+  }
+
+  .app-main::-webkit-scrollbar { width: 4px; }
+  .app-main::-webkit-scrollbar-track { background: transparent; }
+  .app-main::-webkit-scrollbar-thumb { background: var(--gray-300); border-radius: 4px; }
+
+  .dash-topbar {
+    display: flex; align-items: center; justify-content: space-between;
+  }
+
+  .dash-greeting { font-size: 13px; font-weight: 700; color: var(--gray-800); }
+  .dash-date { font-size: 10px; color: var(--gray-500); }
+
+  .dash-stats {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+
+  .stat-card {
+    background: var(--white);
+    border-radius: var(--radius-md);
+    padding: 10px 12px;
+    box-shadow: var(--shadow-sm);
+    border: 1px solid var(--gray-100);
+    transition: all .2s;
+  }
+
+  .stat-card:hover { box-shadow: var(--shadow-md); transform: translateY(-1px); }
+
+  .stat-label { font-size: 9px; color: var(--gray-500); font-weight: 500; text-transform: uppercase; letter-spacing: .5px; margin-bottom: 4px; }
+  .stat-value { font-size: 20px; font-weight: 800; color: var(--gray-900); line-height: 1; }
+  .stat-delta { font-size: 9px; color: var(--emerald-500); font-weight: 600; margin-top: 2px; }
+
+  .stat-card.blue .stat-value { color: var(--blue-600); }
+  .stat-card.green .stat-value { color: var(--emerald-500); }
+  .stat-card.purple .stat-value { color: var(--purple-500); }
+  .stat-card.amber .stat-value { color: var(--amber-500); }
+
+  .dash-charts {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .mini-chart-card {
+    background: var(--white);
+    border-radius: var(--radius-md);
+    padding: 10px;
+    box-shadow: var(--shadow-sm);
+    border: 1px solid var(--gray-100);
+  }
+
+  .mini-chart-title { font-size: 10px; font-weight: 700; color: var(--gray-700); margin-bottom: 6px; }
+
+  .dash-bottom {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .activity-card {
+    background: var(--white);
+    border-radius: var(--radius-md);
+    padding: 10px;
+    box-shadow: var(--shadow-sm);
+    border: 1px solid var(--gray-100);
+  }
+
+  .activity-title { font-size: 10px; font-weight: 700; color: var(--gray-700); margin-bottom: 8px; }
+
+  .activity-item {
+    display: flex; align-items: center; gap: 8px;
+    padding: 5px 0;
+    border-bottom: 1px solid var(--gray-50);
+  }
+
+  .activity-item:last-child { border-bottom: none; }
+
+  .activity-avatar {
+    width: 22px; height: 22px;
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 9px; font-weight: 700;
+    flex-shrink: 0;
+  }
+
+  .activity-info { flex: 1; min-width: 0; }
+  .activity-name { font-size: 10px; font-weight: 600; color: var(--gray-800); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .activity-sub { font-size: 8px; color: var(--gray-500); }
+
+  .activity-badge {
+    font-size: 8px; font-weight: 700;
+    padding: 2px 6px;
+    border-radius: var(--radius-full);
+  }
+
+  /* ── MOBILE PREVIEWS ── */
+  .mobile-previews {
+    display: flex;
+    gap: 24px;
+    justify-content: center;
+    flex-wrap: wrap;
+    padding: 0 72px;
+    margin: -60px 0 0;
+    position: relative;
+    z-index: 10;
+  }
+
+  .mobile-frame {
+    width: 220px;
+    background: var(--white);
+    border-radius: 32px;
+    padding: 4px;
+    box-shadow: var(--shadow-xl), 0 0 0 1px var(--gray-200);
+    position: relative;
+    flex-shrink: 0;
+    transform: translateY(0);
+    transition: transform .3s;
+  }
+
+  .mobile-frame:hover { transform: translateY(-8px); }
+
+  .mobile-frame:nth-child(2) { transform: translateY(-20px); }
+  .mobile-frame:nth-child(2):hover { transform: translateY(-28px); }
+
+  .mobile-notch {
+    width: 60px; height: 10px;
+    background: var(--gray-900);
+    border-radius: var(--radius-full);
+    margin: 6px auto 0;
+  }
+
+  .mobile-screen {
+    background: var(--gray-50);
+    border-radius: 28px;
+    overflow: hidden;
+    min-height: 360px;
+  }
+
+  .mobile-header {
+    background: var(--white);
+    padding: 12px 14px 10px;
+    border-bottom: 1px solid var(--gray-100);
+  }
+
+  .mobile-title { font-size: 12px; font-weight: 800; color: var(--gray-900); }
+  .mobile-sub { font-size: 9px; color: var(--gray-500); }
+
+  /* ── SECTIONS ── */
+  .section {
+    padding: 96px 72px;
+    position: relative;
+  }
+
+  .section-header { text-align: center; margin-bottom: 64px; }
+
+  .section-badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--blue-50);
+    border: 1px solid var(--blue-100);
+    color: var(--blue-700);
+    border-radius: var(--radius-full);
+    padding: 5px 14px;
+    font-size: 12px; font-weight: 600;
+    margin-bottom: 16px;
+  }
+
+  .section-title {
+    font-size: clamp(28px, 3.5vw, 42px);
+    font-weight: 800;
+    color: var(--gray-900);
+    letter-spacing: -1px;
+    line-height: 1.15;
+    margin-bottom: 16px;
+  }
+
+  .section-subtitle {
+    font-size: 17px;
+    color: var(--gray-500);
+    max-width: 560px;
+    margin: 0 auto;
+    line-height: 1.6;
+  }
+
+  /* ── WORKFLOW SECTION ── */
+  .workflow-section { background: var(--white); }
+
+  .workflow-flow {
+    display: flex;
+    align-items: flex-start;
+    gap: 0;
+    justify-content: center;
+    flex-wrap: wrap;
+    position: relative;
+  }
+
+  .workflow-step {
+    display: flex; align-items: flex-start;
+  }
+
+  .workflow-card {
+    width: 220px;
+    background: var(--white);
+    border: 1.5px solid var(--gray-200);
+    border-radius: var(--radius-xl);
+    padding: 24px 20px;
+    box-shadow: var(--shadow-md);
+    position: relative;
+    transition: all .25s;
+    flex-shrink: 0;
+  }
+
+  .workflow-card:hover {
+    border-color: var(--blue-300);
+    box-shadow: var(--shadow-blue);
+    transform: translateY(-4px);
+  }
+
+  .workflow-card.active {
+    border-color: var(--blue-500);
+    background: var(--blue-50);
+  }
+
+  .workflow-num {
+    position: absolute;
+    top: -12px; left: 20px;
+    width: 24px; height: 24px;
+    background: var(--blue-600);
+    color: white;
+    border-radius: 50%;
+    font-size: 11px; font-weight: 800;
+    display: flex; align-items: center; justify-content: center;
+  }
+
+  .workflow-icon {
+    width: 44px; height: 44px;
+    border-radius: var(--radius-md);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 22px;
+    margin-bottom: 14px;
+  }
+
+  .workflow-card-title { font-size: 14px; font-weight: 700; color: var(--gray-900); margin-bottom: 12px; }
+
+  .workflow-field {
+    display: flex; align-items: center; gap: 8px;
+    background: var(--gray-50);
+    border: 1px solid var(--gray-200);
+    border-radius: var(--radius-sm);
+    padding: 7px 10px;
+    margin-bottom: 6px;
+    font-size: 11px; color: var(--gray-600);
+  }
+
+  .workflow-field-icon { font-size: 12px; }
+
+  .workflow-role {
+    display: flex; gap: 6px; flex-wrap: wrap;
+  }
+
+  .role-chip {
+    flex: 1;
+    text-align: center;
+    padding: 8px;
+    border-radius: var(--radius-sm);
+    font-size: 11px; font-weight: 600;
+    cursor: pointer;
+    transition: all .2s;
+  }
+
+  .role-chip.student { background: var(--blue-50); color: var(--blue-700); border: 1.5px solid var(--blue-200); }
+  .role-chip.teacher { background: #f0fdf4; color: #15803d; border: 1.5px solid #bbf7d0; }
+  .role-chip.admin { background: #fdf4ff; color: #7e22ce; border: 1.5px solid #e9d5ff; }
+  .role-chip:hover { transform: scale(1.04); }
+
+  .workflow-arrow {
+    display: flex; align-items: center;
+    padding: 0 8px;
+    margin-top: 90px;
+    color: var(--blue-400);
+    font-size: 18px;
+    flex-shrink: 0;
+  }
+
+  /* ── CLASS DETAIL ── */
+  .class-detail-section { background: #f8faff; }
+
+  .class-detail-grid {
+    display: grid;
+    grid-template-columns: 1fr 1.5fr;
+    gap: 32px;
+    align-items: start;
+  }
+
+  .qr-card {
+    background: var(--white);
+    border-radius: var(--radius-2xl);
+    padding: 40px;
+    box-shadow: var(--shadow-lg);
+    text-align: center;
+    border: 1px solid var(--gray-100);
+  }
+
+  .qr-placeholder {
+    width: 180px; height: 180px;
+    background: var(--gray-900);
+    border-radius: var(--radius-lg);
+    margin: 0 auto 20px;
+    display: flex; align-items: center; justify-content: center;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .qr-grid {
+    display: grid;
+    grid-template-columns: repeat(9, 1fr);
+    grid-template-rows: repeat(9, 1fr);
+    gap: 2px;
+    padding: 8px;
+    width: 100%; height: 100%;
+  }
+
+  .qr-cell { background: var(--white); border-radius: 1px; }
+  .qr-cell.dark { background: transparent; }
+
+  .class-code {
+    font-size: 28px;
+    font-weight: 900;
+    letter-spacing: 6px;
+    color: var(--gray-900);
+    font-family: 'Courier New', monospace;
+    margin-bottom: 6px;
+  }
+
+  .class-code-label { font-size: 12px; color: var(--gray-500); margin-bottom: 20px; }
+
+  .qr-actions { display: flex; gap: 10px; justify-content: center; }
+
+  .btn-outline {
+    padding: 9px 20px;
+    border: 1.5px solid var(--gray-300);
+    background: var(--white);
+    border-radius: var(--radius-full);
+    font-size: 12px; font-weight: 600;
+    color: var(--gray-700);
+    cursor: pointer;
+    display: flex; align-items: center; gap: 6px;
+    transition: all .2s;
+  }
+
+  .btn-outline:hover { border-color: var(--blue-500); color: var(--blue-600); }
+
+  .class-tabs {
+    display: flex; gap: 4px;
+    margin-bottom: 20px;
+    background: var(--gray-100);
+    padding: 4px;
+    border-radius: var(--radius-lg);
+    width: fit-content;
+  }
+
+  .class-tab {
+    padding: 7px 16px;
+    border-radius: var(--radius-md);
+    font-size: 12px; font-weight: 600;
+    cursor: pointer;
+    color: var(--gray-600);
+    transition: all .2s;
+  }
+
+  .class-tab.active {
+    background: var(--white);
+    color: var(--blue-600);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .students-list { display: flex; flex-direction: column; gap: 8px; }
+
+  .student-row {
+    display: flex; align-items: center; gap: 12px;
+    background: var(--white);
+    border-radius: var(--radius-lg);
+    padding: 12px 16px;
+    border: 1px solid var(--gray-100);
+    box-shadow: var(--shadow-sm);
+    transition: all .2s;
+  }
+
+  .student-row:hover { box-shadow: var(--shadow-md); border-color: var(--blue-100); }
+
+  .student-avatar {
+    width: 40px; height: 40px;
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 14px; font-weight: 700;
+    color: white;
+    flex-shrink: 0;
+  }
+
+  .student-info { flex: 1; min-width: 0; }
+  .student-name { font-size: 13px; font-weight: 700; color: var(--gray-900); }
+  .student-meta { font-size: 11px; color: var(--gray-500); display: flex; align-items: center; gap: 8px; }
+
+  .level-badge {
+    font-size: 10px; font-weight: 700;
+    padding: 2px 8px;
+    border-radius: var(--radius-full);
+    background: linear-gradient(135deg, var(--amber-400), var(--orange-400));
+    color: white;
+    white-space: nowrap;
+  }
+
+  .xp-bar-wrap { flex: 1; max-width: 80px; }
+  .xp-bar { height: 4px; background: var(--gray-100); border-radius: 2px; overflow: hidden; }
+  .xp-fill { height: 100%; background: linear-gradient(90deg, var(--blue-500), var(--indigo-500)); border-radius: 2px; }
+  .xp-text { font-size: 8px; color: var(--gray-500); margin-top: 2px; text-align: right; }
+
+  .status-dot {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .status-dot.hadir { background: var(--emerald-500); }
+  .status-dot.sakit { background: var(--amber-500); }
+  .status-dot.izin { background: var(--blue-400); }
+  .status-dot.alpha { background: var(--red-500); }
+
+  /* ── ATTENDANCE TABLE ── */
+  .table-section { background: var(--white); }
+
+  .big-table-wrap {
+    background: var(--white);
+    border-radius: var(--radius-2xl);
+    overflow: hidden;
+    box-shadow: var(--shadow-lg);
+    border: 1px solid var(--gray-100);
+  }
+
+  .table-toolbar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 20px 24px;
+    border-bottom: 1px solid var(--gray-100);
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .table-title { font-size: 16px; font-weight: 800; color: var(--gray-900); }
+
+  .search-input {
+    display: flex; align-items: center; gap: 8px;
+    background: var(--gray-50);
+    border: 1.5px solid var(--gray-200);
+    border-radius: var(--radius-full);
+    padding: 8px 16px;
+    font-size: 13px; color: var(--gray-600);
+  }
+
+  .filter-chips { display: flex; gap: 8px; }
+
+  .filter-chip {
+    padding: 5px 14px;
+    border-radius: var(--radius-full);
+    font-size: 12px; font-weight: 600;
+    cursor: pointer;
+    border: 1.5px solid var(--gray-200);
+    background: var(--white);
+    color: var(--gray-600);
+    transition: all .2s;
+  }
+
+  .filter-chip.active { background: var(--blue-600); color: white; border-color: var(--blue-600); }
+
+  table { width: 100%; border-collapse: collapse; }
+
+  thead tr { background: var(--gray-50); }
+  thead th {
+    padding: 11px 20px;
+    text-align: left;
+    font-size: 11px; font-weight: 700;
+    color: var(--gray-500);
+    text-transform: uppercase;
+    letter-spacing: .5px;
+    border-bottom: 1px solid var(--gray-100);
+    white-space: nowrap;
+  }
+
+  tbody tr {
+    border-bottom: 1px solid var(--gray-50);
+    transition: background .15s;
+  }
+
+  tbody tr:hover { background: var(--blue-50); }
+  tbody tr:last-child { border-bottom: none; }
+
+  tbody td {
+    padding: 12px 20px;
+    font-size: 13px; color: var(--gray-700);
+    vertical-align: middle;
+  }
+
+  .td-student {
+    display: flex; align-items: center; gap: 10px;
+  }
+
+  .td-avatar {
+    width: 32px; height: 32px;
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 700;
+    color: white;
+    flex-shrink: 0;
+  }
+
+  .td-name { font-weight: 600; font-size: 13px; }
+  .td-sub { font-size: 11px; color: var(--gray-500); }
+
+  .att-badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 4px 10px;
+    border-radius: var(--radius-full);
+    font-size: 11px; font-weight: 700;
+    white-space: nowrap;
+  }
+
+  .att-badge.hadir { background: #ecfdf5; color: #065f46; }
+  .att-badge.sakit { background: #fffbeb; color: #92400e; }
+  .att-badge.izin { background: var(--blue-50); color: var(--blue-800); }
+  .att-badge.alpha { background: #fef2f2; color: #991b1b; }
+
+  .td-xp { font-weight: 700; color: var(--indigo-500); font-size: 13px; }
+
+  .td-level {
+    display: inline-flex; align-items: center; gap: 4px;
+    background: linear-gradient(135deg, #fef3c7, #fde68a);
+    color: #92400e;
+    padding: 3px 10px;
+    border-radius: var(--radius-full);
+    font-size: 11px; font-weight: 700;
+  }
+
+  /* ── GROUP CHAT ── */
+  .chat-section { background: var(--gray-900); }
+  .chat-section .section-title { color: white; }
+  .chat-section .section-subtitle { color: rgba(255,255,255,.5); }
+  .chat-section .section-badge { background: rgba(99,102,241,.2); border-color: rgba(99,102,241,.3); color: #a5b4fc; }
+
+  .discord-ui {
+    background: #1e1f22;
+    border-radius: var(--radius-2xl);
+    overflow: hidden;
+    display: grid;
+    grid-template-columns: 220px 64px 1fr;
+    height: 500px;
+    box-shadow: var(--shadow-xl);
+  }
+
+  .discord-servers {
+    background: #1e1f22;
+    display: flex; flex-direction: column; align-items: center;
+    padding: 12px 0; gap: 6px;
+    border-right: 1px solid #2b2d31;
+  }
+
+  .discord-server-icon {
+    width: 44px; height: 44px;
+    border-radius: 50%;
+    background: #2b2d31;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 18px;
+    cursor: pointer;
+    transition: all .2s;
+    color: white; font-weight: 700; font-size: 12px;
+  }
+
+  .discord-server-icon.active { border-radius: var(--radius-md); background: var(--indigo-500); }
+  .discord-server-icon:hover:not(.active) { border-radius: var(--radius-md); background: var(--indigo-500); }
+
+  .discord-channels {
+    background: #2b2d31;
+    padding: 12px 0;
+    overflow-y: auto;
+    border-right: 1px solid #1e1f22;
+  }
+
+  .discord-channels::-webkit-scrollbar { width: 3px; }
+  .discord-channels::-webkit-scrollbar-thumb { background: #1e1f22; border-radius: 2px; }
+
+  .discord-server-name {
+    font-size: 11px; font-weight: 800;
+    color: var(--white);
+    padding: 8px 12px;
+    border-bottom: 1px solid rgba(255,255,255,.05);
+    margin-bottom: 8px;
+  }
+
+  .discord-category {
+    font-size: 9px; font-weight: 700; letter-spacing: 1px;
+    color: rgba(255,255,255,.3);
+    padding: 4px 12px;
+    text-transform: uppercase;
+    margin-top: 8px;
+  }
+
+  .discord-channel {
+    display: flex; align-items: center; gap: 6px;
+    padding: 5px 12px;
+    color: rgba(255,255,255,.45);
+    font-size: 11px; font-weight: 500;
+    cursor: pointer;
+    border-radius: 0;
+    transition: all .15s;
+  }
+
+  .discord-channel:hover, .discord-channel.active {
+    background: rgba(255,255,255,.07);
+    color: white;
+  }
+
+  .discord-channel-icon { font-size: 13px; }
+
+  .discord-chat {
+    display: flex; flex-direction: column;
+    background: #313338;
+  }
+
+  .discord-chat-header {
+    padding: 12px 16px;
+    border-bottom: 1px solid #1e1f22;
+    display: flex; align-items: center; gap: 8px;
+  }
+
+  .discord-chat-title { font-size: 13px; font-weight: 700; color: white; }
+  .discord-chat-sub { font-size: 10px; color: rgba(255,255,255,.4); }
+  .discord-online { width: 8px; height: 8px; background: var(--emerald-500); border-radius: 50%; }
+
+  .discord-messages {
+    flex: 1; overflow-y: auto;
+    padding: 12px 16px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+
+  .discord-messages::-webkit-scrollbar { width: 4px; }
+  .discord-messages::-webkit-scrollbar-thumb { background: #1e1f22; border-radius: 2px; }
+
+  .discord-msg { display: flex; gap: 10px; align-items: flex-start; }
+
+  .discord-msg-avatar {
+    width: 34px; height: 34px;
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 12px; font-weight: 700;
+    flex-shrink: 0; color: white;
+  }
+
+  .discord-msg-body { flex: 1; min-width: 0; }
+
+  .discord-msg-header {
+    display: flex; align-items: baseline; gap: 8px;
+    margin-bottom: 3px;
+  }
+
+  .discord-msg-name { font-size: 12px; font-weight: 700; color: white; }
+  .discord-msg-time { font-size: 9px; color: rgba(255,255,255,.3); }
+  .discord-msg-role {
+    font-size: 8px; font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 3px;
+    background: rgba(99,102,241,.3);
+    color: #a5b4fc;
+  }
+
+  .discord-msg-text { font-size: 12px; color: rgba(255,255,255,.85); line-height: 1.5; }
+
+  .discord-input-area {
+    padding: 10px 16px;
+    border-top: 1px solid #1e1f22;
+    display: flex; align-items: center; gap: 8px;
+  }
+
+  .discord-input {
+    flex: 1;
+    background: #383a40;
+    border: none; border-radius: 8px;
+    padding: 8px 14px;
+    color: white; font-size: 12px;
+    outline: none;
+    font-family: 'Inter', sans-serif;
+  }
+
+  .discord-input::placeholder { color: rgba(255,255,255,.3); }
+
+  .discord-send-btn {
+    width: 32px; height: 32px;
+    background: var(--indigo-500);
+    border: none; border-radius: 6px;
+    color: white; font-size: 14px;
+    cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+    transition: all .2s;
+  }
+
+  .discord-send-btn:hover { background: var(--blue-600); }
+
+  .typing-indicator {
+    display: flex; align-items: center; gap: 6px;
+    padding: 6px 16px;
+    font-size: 10px; color: rgba(255,255,255,.4);
+  }
+
+  .typing-dots { display: flex; gap: 3px; }
+  .typing-dot {
+    width: 4px; height: 4px;
+    background: rgba(255,255,255,.4);
+    border-radius: 50%;
+    animation: typingBounce 1.4s infinite;
+  }
+  .typing-dot:nth-child(2) { animation-delay: .2s; }
+  .typing-dot:nth-child(3) { animation-delay: .4s; }
+
+  @keyframes typingBounce {
+    0%, 60%, 100% { transform: translateY(0); }
+    30% { transform: translateY(-4px); }
+  }
+
+  /* ── XP SYSTEM ── */
+  .xp-section { background: linear-gradient(135deg, #0f172a 0%, #1e1a3a 50%, #0f172a 100%); }
+  .xp-section .section-title { color: white; }
+  .xp-section .section-subtitle { color: rgba(255,255,255,.5); }
+  .xp-section .section-badge { background: rgba(251,191,36,.15); border-color: rgba(251,191,36,.3); color: #fbbf24; }
+
+  .xp-levels-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 16px;
+    margin-bottom: 40px;
+  }
+
+  .level-card {
+    background: rgba(255,255,255,.05);
+    border: 1px solid rgba(255,255,255,.1);
+    border-radius: var(--radius-xl);
+    padding: 24px 20px;
+    text-align: center;
+    transition: all .25s;
+    backdrop-filter: blur(8px);
+    cursor: pointer;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .level-card:hover {
+    background: rgba(255,255,255,.1);
+    border-color: rgba(255,255,255,.2);
+    transform: translateY(-4px);
+  }
+
+  .level-card.owner {
+    border-color: #f59e0b;
+    background: rgba(245,158,11,.1);
+  }
+
+  .level-icon { font-size: 36px; margin-bottom: 12px; }
+  .level-name { font-size: 16px; font-weight: 800; color: white; margin-bottom: 4px; }
+  .level-range { font-size: 12px; color: rgba(255,255,255,.4); margin-bottom: 12px; }
+  .level-xp { font-size: 20px; font-weight: 900; color: #fbbf24; }
+
+  .level-card.owner .level-name { color: #fbbf24; }
+  .level-card.owner .level-icon { animation: crownPulse 2s ease-in-out infinite; }
+
+  @keyframes crownPulse {
+    0%, 100% { transform: scale(1) rotate(0deg); }
+    25% { transform: scale(1.1) rotate(-3deg); }
+    75% { transform: scale(1.1) rotate(3deg); }
+  }
+
+  .owner-badge {
+    position: absolute;
+    top: 10px; right: 10px;
+    background: linear-gradient(135deg, #f59e0b, #d97706);
+    color: white;
+    font-size: 8px; font-weight: 800;
+    padding: 3px 8px;
+    border-radius: var(--radius-full);
+    text-transform: uppercase;
+    letter-spacing: 1px;
+  }
+
+  .xp-rules-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 16px;
+  }
+
+  .xp-rule-card {
+    background: rgba(255,255,255,.04);
+    border: 1px solid rgba(255,255,255,.08);
+    border-radius: var(--radius-xl);
+    padding: 20px;
+    transition: all .2s;
+  }
+
+  .xp-rule-card:hover { background: rgba(255,255,255,.07); }
+
+  .xp-rule-icon { font-size: 24px; margin-bottom: 10px; }
+  .xp-rule-title { font-size: 13px; font-weight: 700; color: white; margin-bottom: 4px; }
+  .xp-rule-desc { font-size: 12px; color: rgba(255,255,255,.4); line-height: 1.5; }
+  .xp-rule-value {
+    display: inline-block;
+    margin-top: 8px;
+    padding: 3px 10px;
+    border-radius: var(--radius-full);
+    font-size: 12px; font-weight: 800;
+  }
+
+  .xp-rule-value.plus { background: rgba(16,185,129,.2); color: #34d399; }
+  .xp-rule-value.minus { background: rgba(239,68,68,.2); color: #f87171; }
+  .xp-rule-value.special { background: rgba(251,191,36,.2); color: #fbbf24; }
+
+  /* ── BADGES ── */
+  .badges-grid {
+    display: flex; gap: 12px; flex-wrap: wrap; justify-content: center;
+    margin-top: 32px;
+  }
+
+  .badge-item {
+    display: flex; flex-direction: column; align-items: center; gap: 6px;
+    background: rgba(255,255,255,.05);
+    border: 1px solid rgba(255,255,255,.1);
+    border-radius: var(--radius-xl);
+    padding: 20px 16px;
+    width: 110px;
+    transition: all .2s;
+    cursor: pointer;
+  }
+
+  .badge-item:hover { background: rgba(255,255,255,.1); transform: scale(1.05); }
+
+  .badge-emoji { font-size: 28px; }
+  .badge-name { font-size: 11px; font-weight: 600; color: rgba(255,255,255,.7); text-align: center; }
+
+  /* ── LEADERBOARD ── */
+  .leaderboard-section { background: #f8faff; }
+
+  .leaderboard-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 24px;
+  }
+
+  .leaderboard-card {
+    background: var(--white);
+    border-radius: var(--radius-2xl);
+    overflow: hidden;
+    box-shadow: var(--shadow-md);
+    border: 1px solid var(--gray-100);
+  }
+
+  .leaderboard-header {
+    padding: 20px 24px 16px;
+    background: linear-gradient(135deg, var(--blue-600), var(--indigo-500));
+    color: white;
+  }
+
+  .leaderboard-header.green { background: linear-gradient(135deg, #059669, #10b981); }
+  .leaderboard-header.amber { background: linear-gradient(135deg, #d97706, #f59e0b); }
+
+  .leaderboard-title { font-size: 14px; font-weight: 800; }
+  .leaderboard-sub { font-size: 11px; opacity: .7; }
+
+  .leaderboard-item {
+    display: flex; align-items: center; gap: 12px;
+    padding: 12px 20px;
+    border-bottom: 1px solid var(--gray-50);
+    transition: background .15s;
+  }
+
+  .leaderboard-item:hover { background: var(--blue-50); }
+  .leaderboard-item:last-child { border-bottom: none; }
+
+  .lb-rank {
+    width: 24px; height: 24px;
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 800;
+    flex-shrink: 0;
+  }
+
+  .lb-rank.gold { background: linear-gradient(135deg, #f59e0b, #d97706); color: white; }
+  .lb-rank.silver { background: linear-gradient(135deg, #9ca3af, #6b7280); color: white; }
+  .lb-rank.bronze { background: linear-gradient(135deg, #d97706, #92400e); color: white; }
+  .lb-rank.other { background: var(--gray-100); color: var(--gray-600); }
+
+  .lb-avatar {
+    width: 34px; height: 34px;
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 12px; font-weight: 700; color: white;
+    flex-shrink: 0;
+  }
+
+  .lb-info { flex: 1; min-width: 0; }
+  .lb-name { font-size: 13px; font-weight: 700; color: var(--gray-900); }
+  .lb-sub { font-size: 11px; color: var(--gray-500); }
+  .lb-score { font-size: 14px; font-weight: 800; color: var(--blue-600); }
+
+  /* ── ANALYTICS ── */
+  .analytics-section { background: var(--white); }
+
+  .analytics-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 24px;
+  }
+
+  .chart-card {
+    background: var(--white);
+    border-radius: var(--radius-2xl);
+    padding: 28px;
+    box-shadow: var(--shadow-md);
+    border: 1px solid var(--gray-100);
+  }
+
+  .chart-card-header {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 20px;
+  }
+
+  .chart-card-title { font-size: 15px; font-weight: 800; color: var(--gray-900); }
+  .chart-card-sub { font-size: 12px; color: var(--gray-500); }
+
+  .chart-period-btns {
+    display: flex; gap: 4px;
+    background: var(--gray-100);
+    padding: 3px;
+    border-radius: var(--radius-md);
+  }
+
+  .period-btn {
+    padding: 4px 10px;
+    border-radius: var(--radius-sm);
+    font-size: 11px; font-weight: 600;
+    cursor: pointer;
+    color: var(--gray-600);
+    border: none; background: transparent;
+    transition: all .2s;
+  }
+
+  .period-btn.active {
+    background: var(--white);
+    color: var(--blue-600);
+    box-shadow: var(--shadow-sm);
+  }
+
+  /* ── TECH STACK ── */
+  .tech-section { background: #f8faff; }
+
+  .tech-grid {
+    display: flex; flex-wrap: wrap; gap: 12px; justify-content: center;
+  }
+
+  .tech-chip {
+    display: flex; align-items: center; gap: 10px;
+    background: var(--white);
+    border: 1.5px solid var(--gray-200);
+    border-radius: var(--radius-xl);
+    padding: 12px 20px;
+    font-size: 13px; font-weight: 700; color: var(--gray-800);
+    box-shadow: var(--shadow-sm);
+    transition: all .2s;
+    cursor: default;
+  }
+
+  .tech-chip:hover { box-shadow: var(--shadow-md); transform: translateY(-2px); border-color: var(--blue-200); }
+
+  .tech-chip-icon { font-size: 20px; }
+
+  /* ── EXPORT ── */
+  .export-row {
+    display: flex; gap: 12px; flex-wrap: wrap; margin-top: 24px;
+  }
+
+  .export-btn {
+    flex: 1; min-width: 150px;
+    display: flex; align-items: center; gap: 12px;
+    background: var(--white);
+    border: 1.5px solid var(--gray-200);
+    border-radius: var(--radius-xl);
+    padding: 16px 20px;
+    cursor: pointer;
+    transition: all .2s;
+    box-shadow: var(--shadow-sm);
+    font-family: 'Inter', sans-serif;
+    text-decoration: none;
+  }
+
+  .export-btn:hover { box-shadow: var(--shadow-md); transform: translateY(-2px); }
+
+  .export-icon {
+    width: 40px; height: 40px;
+    border-radius: var(--radius-md);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 20px;
+    flex-shrink: 0;
+  }
+
+  .export-label { font-size: 14px; font-weight: 700; color: var(--gray-900); }
+  .export-sub { font-size: 11px; color: var(--gray-500); }
+
+  /* ── FOOTER / CTA ── */
+  .cta-section {
+    background: linear-gradient(135deg, var(--blue-600) 0%, var(--indigo-500) 50%, var(--purple-500) 100%);
+    padding: 96px 72px;
+    text-align: center;
+  }
+
+  .cta-title {
+    font-size: 44px; font-weight: 900;
+    color: white; letter-spacing: -1.5px;
+    margin-bottom: 16px;
+  }
+
+  .cta-sub { font-size: 18px; color: rgba(255,255,255,.7); margin-bottom: 36px; }
+
+  .cta-buttons { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+
+  /* ── QR CODE in mobile ── */
+  .qr-visual {
+    width: 140px; height: 140px;
+    background: white;
+    border-radius: var(--radius-lg);
+    margin: 12px auto;
+    display: grid;
+    grid-template-columns: repeat(11, 1fr);
+    grid-template-rows: repeat(11, 1fr);
+    gap: 1.5px;
+    padding: 10px;
+  }
+
+  .qr-px { background: var(--gray-900); border-radius: 1px; }
+  .qr-px.w { background: transparent; }
+
+  /* Mobile chat UI */
+  .chat-msg {
+    display: flex; gap: 8px; align-items: flex-end;
+  }
+
+  .chat-msg.teacher { flex-direction: row; }
+  .chat-msg.student { flex-direction: row-reverse; }
+
+  .chat-avatar {
+    width: 28px; height: 28px;
+    border-radius: 50%;
+    background: var(--blue-500);
+    color: white;
+    font-size: 11px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .chat-bubble {
+    max-width: 70%;
+    padding: 8px 12px;
+    border-radius: 16px;
+    font-size: 11px;
+    line-height: 1.5;
+  }
+
+  .teacher .chat-bubble {
+    background: var(--white);
+    border: 1px solid var(--gray-100);
+    color: var(--gray-800);
+    border-bottom-left-radius: 4px;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .student .chat-bubble {
+    background: var(--blue-600);
+    color: white;
+    border-bottom-right-radius: 4px;
+  }
+
+  .chat-name { display: block; font-size: 9px; font-weight: 700; opacity: .7; margin-bottom: 2px; }
+  .chat-time { display: block; font-size: 8px; opacity: .5; margin-top: 2px; text-align: right; }
+
+  /* Responsive */
+  @media (max-width: 1200px) {
+    .hero { grid-template-columns: 1fr; padding: 60px 40px; }
+    .macbook-wrap { display: none; }
+    .section { padding: 64px 40px; }
+    .mobile-previews { padding: 0 40px; }
+  }
+
+  @media (max-width: 768px) {
+    .hero { padding: 48px 24px; }
+    .section { padding: 48px 24px; }
+    .xp-levels-grid { grid-template-columns: repeat(2, 1fr); }
+    .leaderboard-grid { grid-template-columns: 1fr; }
+    .analytics-grid { grid-template-columns: 1fr; }
+    .xp-rules-grid { grid-template-columns: 1fr; }
+    .class-detail-grid { grid-template-columns: 1fr; }
+    .mobile-previews { display: none; }
+    .workflow-arrow { display: none; }
+    .workflow-flow { flex-direction: column; align-items: center; }
+    .discord-ui { grid-template-columns: 1fr; }
+    .discord-servers, .discord-channels { display: none; }
+  }
+
+  /* Animations */
+  @keyframes fadeInUp {
+    from { opacity: 0; transform: translateY(24px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .fade-up { animation: fadeInUp .5s ease both; }
+  .fade-up-1 { animation-delay: .1s; }
+  .fade-up-2 { animation-delay: .2s; }
+  .fade-up-3 { animation-delay: .3s; }
+  .fade-up-4 { animation-delay: .4s; }
+
+  @keyframes pulse-glow {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(59,130,246,0); }
+    50% { box-shadow: 0 0 0 8px rgba(59,130,246,.12); }
+  }
+
+  .pulse { animation: pulse-glow 2s infinite; }
+
+  @keyframes shake {
+    0%,100%{ transform:translateX(0); }
+    20%    { transform:translateX(-6px); }
+    40%    { transform:translateX(6px); }
+    60%    { transform:translateX(-4px); }
+    80%    { transform:translateX(4px); }
+  }
+
+  @keyframes modalPop {
+    from { opacity:0; transform: scale(.92) translateY(12px); }
+    to   { opacity:1; transform: scale(1)  translateY(0); }
+  }
+
+  .gradient-text {
+    background: linear-gradient(90deg, var(--blue-600), var(--indigo-500), var(--purple-500));
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+
+  /* Heatmap */
+  .heatmap-row { display: flex; gap: 3px; }
+  .heatmap-cell {
+    width: 14px; height: 14px;
+    border-radius: 3px;
+    transition: all .2s;
+    cursor: pointer;
+  }
+  .heatmap-cell:hover { transform: scale(1.3); }
+  .heatmap-cell.l0 { background: var(--gray-100); }
+  .heatmap-cell.l1 { background: #bfdbfe; }
+  .heatmap-cell.l2 { background: #93c5fd; }
+  .heatmap-cell.l3 { background: #60a5fa; }
+  .heatmap-cell.l4 { background: #2563eb; }
+
+  .heatmap-grid { display: flex; flex-direction: column; gap: 3px; }
+</style>
+</head>
+<body>
+
+<!-- ═══════════════════════════════ HERO ═══════════════════════════════ -->
+<section class="hero">
+  <div class="hero-left">
+    <div class="hero-badge fade-up">
+      <span class="hero-badge-dot"></span>
+      Edu Management Platform 2026
+    </div>
+
+    <h1 class="hero-title fade-up fade-up-1">
+      HTML<br><span>ABSENSI</span>
+    </h1>
+
+    <p class="hero-subtitle fade-up fade-up-2">
+      <strong>Sistem Absensi & Manajemen Kelas</strong><br>
+      Dengan List, Dashboard, XP System dan Group Chat
+    </p>
+
+    <div class="hero-features fade-up fade-up-3">
+      <div class="hero-feature"><div class="hero-feature-icon">✅</div><span class="hero-feature-text">Absensi Cepat & Akurat</span></div>
+      <div class="hero-feature"><div class="hero-feature-icon">📱</div><span class="hero-feature-text">QR Code atau Kode 5 Digit</span></div>
+      <div class="hero-feature"><div class="hero-feature-icon">📊</div><span class="hero-feature-text">Dashboard Akademik</span></div>
+      <div class="hero-feature"><div class="hero-feature-icon">⚡</div><span class="hero-feature-text">XP & Level System</span></div>
+      <div class="hero-feature"><div class="hero-feature-icon">💬</div><span class="hero-feature-text">Group Chat Kelas</span></div>
+      <div class="hero-feature"><div class="hero-feature-icon">👥</div><span class="hero-feature-text">Multi Role</span></div>
+      <div class="hero-feature"><div class="hero-feature-icon">🏫</div><span class="hero-feature-text">Sekolah & Universitas</span></div>
+      <div class="hero-feature"><div class="hero-feature-icon">📡</div><span class="hero-feature-text">Real-time Statistik</span></div>
+    </div>
+
+    <div class="hero-buttons fade-up fade-up-4">
+      <button id="hero-auth-btn" class="btn-primary pulse" onclick="showAuthModal('signup')">🚀 Daftar Gratis</button>
+      <button class="btn-secondary" onclick="showAuthModal('login')">🔐 Masuk</button>
+    </div>
+    <div id="hero-user-info" style="display:none; margin-top:16px;"></div>
+
+    <div class="hero-fb-status fade-up fade-up-4">
+      <span>Firebase:</span>
+      <span id="fb-status">🔴 Connecting...</span>
+    </div>
+  </div>
+
+  <div class="macbook-wrap fade-up fade-up-2">
+    <div class="macbook">
+      <div class="macbook-screen">
+        <div class="macbook-notch"></div>
+        <div class="macbook-inner">
+          <!-- Sidebar -->
+          <div class="app-sidebar">
+            <div class="sidebar-logo">
+              <div class="sidebar-logo-text">HTML ABSENSI</div>
+              <div class="sidebar-logo-sub">edu platform</div>
+            </div>
+
+            <div class="sidebar-section-label">Main</div>
+            <div class="sidebar-item active"><span class="sidebar-item-icon">📊</span> Dashboard</div>
+            <div class="sidebar-item"><span class="sidebar-item-icon">🏫</span> Kelas Saya</div>
+            <div class="sidebar-item"><span class="sidebar-item-icon">✅</span> Absensi</div>
+            <div class="sidebar-item"><span class="sidebar-item-icon">👥</span> List Siswa</div>
+            <div class="sidebar-item"><span class="sidebar-item-icon">💬</span> Group Chat</div>
+
+            <div class="sidebar-section-label">Reports</div>
+            <div class="sidebar-item"><span class="sidebar-item-icon">📈</span> Laporan</div>
+            <div class="sidebar-item"><span class="sidebar-item-icon">⚙️</span> Pengaturan</div>
+
+            <div class="sidebar-school">
+              <div class="sidebar-school-name">SMA Negeri 1 Jakarta</div>
+              <div class="sidebar-school-sub">ID: JKT-2024-001</div>
+            </div>
+
+            <button class="sidebar-btn">＋ Buat Kelas</button>
+          </div>
+
+          <!-- Main Dashboard -->
+          <div class="app-main">
+            <div class="dash-topbar">
+              <div>
+                <div class="dash-greeting">Selamat pagi, Bu Anita 👋</div>
+                <div class="dash-date">Senin, 9 Juni 2026</div>
+              </div>
+            </div>
+
+            <div class="dash-stats">
+              <div class="stat-card blue">
+                <div class="stat-label">Total Kelas</div>
+                <div class="stat-value" id="stat-kelas">12</div>
+                <div class="stat-delta">▲ 2 bulan ini</div>
+              </div>
+              <div class="stat-card green">
+                <div class="stat-label">Total Siswa</div>
+                <div class="stat-value" id="stat-siswa">347</div>
+                <div class="stat-delta">▲ 18 siswa baru</div>
+              </div>
+              <div class="stat-card amber">
+                <div class="stat-label">Kehadiran</div>
+                <div class="stat-value" id="stat-kehadiran">94%</div>
+                <div class="stat-delta">▲ 2% vs minggu lalu</div>
+              </div>
+              <div class="stat-card purple">
+                <div class="stat-label">XP Hari Ini</div>
+                <div class="stat-value" id="stat-xp">2.1K</div>
+                <div class="stat-delta">▲ 340 XP baru</div>
+              </div>
+            </div>
+
+            <div class="dash-charts">
+              <div class="mini-chart-card">
+                <div class="mini-chart-title">📈 Kehadiran 7 Hari</div>
+                <div style="height:70px; position:relative;">
+                  <canvas id="miniAttChart"></canvas>
+                </div>
+              </div>
+              <div class="mini-chart-card">
+                <div class="mini-chart-title">⚡ XP Harian</div>
+                <div style="height:70px; position:relative;">
+                  <canvas id="miniXPChart"></canvas>
+                </div>
+              </div>
+            </div>
+
+            <div class="dash-bottom">
+              <div class="activity-card">
+                <div class="activity-title">🔔 Aktivitas Terbaru</div>
+                <div class="activity-item">
+                  <div class="activity-avatar" style="background:linear-gradient(135deg,#3b82f6,#6366f1)">A</div>
+                  <div class="activity-info">
+                    <div class="activity-name">Aldo Permana</div>
+                    <div class="activity-sub">Hadir — XII IPA 1 • 07:30</div>
+                  </div>
+                  <span class="activity-badge" style="background:#ecfdf5;color:#065f46">+5 XP</span>
+                </div>
+                <div class="activity-item">
+                  <div class="activity-avatar" style="background:linear-gradient(135deg,#8b5cf6,#ec4899)">S</div>
+                  <div class="activity-info">
+                    <div class="activity-name">Siti Rahayu</div>
+                    <div class="activity-sub">Submit Tugas Fisika • 08:12</div>
+                  </div>
+                  <span class="activity-badge" style="background:#eff6ff;color:#1e40af">+85 XP</span>
+                </div>
+                <div class="activity-item">
+                  <div class="activity-avatar" style="background:linear-gradient(135deg,#f59e0b,#ef4444)">R</div>
+                  <div class="activity-info">
+                    <div class="activity-name">Rizky Darmawan</div>
+                    <div class="activity-sub">Level naik! → Pintar ⬆</div>
+                  </div>
+                  <span class="activity-badge" style="background:#fef3c7;color:#92400e">🏆 +100 XP</span>
+                </div>
+              </div>
+
+              <div class="activity-card">
+                <div class="activity-title">🏆 Leaderboard Hari Ini</div>
+                <div class="activity-item">
+                  <div style="font-size:18px; width:28px; text-align:center">🥇</div>
+                  <div class="activity-avatar" style="background:linear-gradient(135deg,#f59e0b,#d97706)">N</div>
+                  <div class="activity-info">
+                    <div class="activity-name">Nabila Azzahra</div>
+                    <div class="activity-sub">XII IPA 2 • Jenius!</div>
+                  </div>
+                  <span class="activity-badge" style="background:#fef3c7;color:#92400e">1,240 XP</span>
+                </div>
+                <div class="activity-item">
+                  <div style="font-size:18px; width:28px; text-align:center">🥈</div>
+                  <div class="activity-avatar" style="background:linear-gradient(135deg,#6b7280,#374151)">F</div>
+                  <div class="activity-info">
+                    <div class="activity-name">Farhan Maulana</div>
+                    <div class="activity-sub">XII IPS 1 • Pintar</div>
+                  </div>
+                  <span class="activity-badge" style="background:#f3f4f6;color:#374151">987 XP</span>
+                </div>
+                <div class="activity-item">
+                  <div style="font-size:18px; width:28px; text-align:center">🥉</div>
+                  <div class="activity-avatar" style="background:linear-gradient(135deg,#d97706,#92400e)">C</div>
+                  <div class="activity-info">
+                    <div class="activity-name">Clara Kusuma</div>
+                    <div class="activity-sub">XI IPA 3 • Lumayan Pintar</div>
+                  </div>
+                  <span class="activity-badge" style="background:#fef3c7;color:#92400e">756 XP</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="macbook-base"></div>
+      <div class="macbook-foot"></div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ MOBILE PREVIEWS ═══════════════════════════════ -->
+<div style="background: linear-gradient(180deg,#1e3a8a 0%, #f0f4ff 100%); padding: 80px 72px 40px;">
+  <div style="text-align:center; margin-bottom:40px;">
+    <div class="section-badge" style="background:rgba(255,255,255,.2); border-color:rgba(255,255,255,.3); color:white; margin-bottom:12px;">📱 Mobile Experience</div>
+    <h2 style="font-size:36px; font-weight:800; color:white; letter-spacing:-1px;">Tersedia di Semua Perangkat</h2>
+  </div>
+
+  <div style="display:flex; gap:24px; justify-content:center; flex-wrap:wrap; align-items:flex-start;">
+
+    <!-- Mobile 1: QR Attendance -->
+    <div class="mobile-frame">
+      <div class="mobile-notch"></div>
+      <div class="mobile-screen">
+        <div class="mobile-header">
+          <div class="mobile-title">📱 Absensi QR</div>
+          <div class="mobile-sub">XII IPA 1 • Senin 07:30</div>
+        </div>
+        <div style="padding:16px;">
+          <div style="background:var(--blue-600); border-radius:var(--radius-xl); padding:16px; text-align:center; margin-bottom:12px;">
+            <div style="color:rgba(255,255,255,.7); font-size:10px; margin-bottom:8px; font-weight:600; text-transform:uppercase; letter-spacing:1px;">Scan QR Code</div>
+            <div class="qr-visual" id="qr-vis">
+            </div>
+            <div style="color:white; font-size:18px; font-weight:900; letter-spacing:6px; font-family:monospace; margin-top:8px;">AX7K2</div>
+            <div style="color:rgba(255,255,255,.5); font-size:9px;">Kode berlaku 5 menit</div>
+          </div>
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:12px;">
+            <button style="background:var(--emerald-500); color:white; border:none; border-radius:var(--radius-md); padding:10px; font-size:11px; font-weight:700; cursor:pointer;">📷 Scan</button>
+            <button style="background:var(--white); border:1.5px solid var(--gray-200); color:var(--gray-700); border-radius:var(--radius-md); padding:10px; font-size:11px; font-weight:700; cursor:pointer;">📤 Share</button>
+          </div>
+          <div style="background:var(--gray-50); border-radius:var(--radius-md); padding:10px;">
+            <div style="font-size:10px; font-weight:700; color:var(--gray-700); margin-bottom:6px;">Status Hari Ini</div>
+            <div style="display:flex; gap:6px;">
+              <div style="flex:1; text-align:center; background:#ecfdf5; border-radius:var(--radius-sm); padding:6px; font-size:9px; font-weight:700; color:#065f46;">✅ Hadir<br><span style="font-size:14px;">28</span></div>
+              <div style="flex:1; text-align:center; background:#fffbeb; border-radius:var(--radius-sm); padding:6px; font-size:9px; font-weight:700; color:#92400e;">🤒 Sakit<br><span style="font-size:14px;">2</span></div>
+              <div style="flex:1; text-align:center; background:var(--blue-50); border-radius:var(--radius-sm); padding:6px; font-size:9px; font-weight:700; color:var(--blue-800);">📝 Izin<br><span style="font-size:14px;">1</span></div>
+              <div style="flex:1; text-align:center; background:#fef2f2; border-radius:var(--radius-sm); padding:6px; font-size:9px; font-weight:700; color:#991b1b;">❌ Alpha<br><span style="font-size:14px;">1</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Mobile 2: Group Chat (elevated) -->
+    <div class="mobile-frame" style="transform:translateY(-20px);">
+      <div class="mobile-notch"></div>
+      <div class="mobile-screen">
+        <div style="background:var(--gray-900); padding:12px 14px 10px; display:flex; align-items:center; gap:8px;">
+          <div style="width:28px; height:28px; background:var(--indigo-500); border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:12px; color:white; font-weight:700;">XII</div>
+          <div>
+            <div style="font-size:11px; font-weight:700; color:white;">XII IPA 1 Chat</div>
+            <div style="font-size:9px; color:rgba(255,255,255,.5);">32 anggota • 5 online</div>
+          </div>
+          <span style="margin-left:auto; font-size:16px;">📌</span>
+        </div>
+        <div id="live-chat-msgs" style="background:#313338; padding:12px; min-height:220px; display:flex; flex-direction:column; gap:10px;">
+          <div class="chat-msg teacher">
+            <div class="chat-avatar" style="background:var(--emerald-500);">G</div>
+            <div class="chat-bubble">
+              <span class="chat-name">Bu Guru (Wali Kelas)</span>
+              Selamat pagi! Jangan lupa kumpulkan tugas fisika hari ini ya 📚
+              <span class="chat-time">07:15</span>
+            </div>
+          </div>
+          <div class="chat-msg student">
+            <div class="chat-avatar" style="background:var(--blue-500);">A</div>
+            <div class="chat-bubble">
+              <span class="chat-name">Aldo</span>
+              Siap bu! 👍
+              <span class="chat-time">07:22</span>
+            </div>
+          </div>
+          <div class="chat-msg teacher">
+            <div class="chat-avatar" style="background:var(--emerald-500);">G</div>
+            <div class="chat-bubble">
+              <span class="chat-name">Bu Guru</span>
+              Ada yang belum hadir? 🤔
+              <span class="chat-time">07:31</span>
+            </div>
+          </div>
+          <div class="chat-msg student">
+            <div class="chat-avatar" style="background:var(--purple-500);">N</div>
+            <div class="chat-bubble">
+              <span class="chat-name">Nabila</span>
+              Rizky sakit bu 🤒
+              <span class="chat-time">07:32</span>
+            </div>
+          </div>
+        </div>
+        <div style="display:flex; align-items:center; gap:6px; padding:8px 12px; background:#2b2d31; border-top:1px solid #1e1f22;">
+          <input style="flex:1; background:#383a40; border:none; border-radius:16px; padding:7px 12px; color:white; font-size:11px; outline:none; font-family:Inter,sans-serif;" placeholder="Ketik pesan...">
+          <button onclick="sendChatMsg(document.querySelector('.discord-input-mobile').value || 'Halo! 👋', 'Anda', 'student'); this.previousElementSibling.value='';" style="background:var(--indigo-500); border:none; border-radius:50%; width:30px; height:30px; color:white; font-size:13px; cursor:pointer;">➤</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Mobile 3: Attendance List -->
+    <div class="mobile-frame">
+      <div class="mobile-notch"></div>
+      <div class="mobile-screen">
+        <div class="mobile-header">
+          <div class="mobile-title">📋 List Absensi</div>
+          <div class="mobile-sub">XII IPA 1 • 9 Juni 2026</div>
+        </div>
+        <div style="padding:10px;">
+          <div style="background:var(--blue-50); border:1px solid var(--blue-200); border-radius:var(--radius-md); padding:8px 12px; margin-bottom:10px; font-size:10px; font-weight:600; color:var(--blue-700);">✅ 28/32 sudah hadir (87.5%)</div>
+          <div style="display:flex; flex-direction:column; gap:5px;">
+            <div style="display:flex; align-items:center; gap:8px; padding:7px 10px; background:var(--white); border-radius:var(--radius-md); border:1px solid var(--gray-100);">
+              <div style="width:24px; height:24px; border-radius:50%; background:linear-gradient(135deg,#3b82f6,#6366f1); color:white; display:flex; align-items:center; justify-content:center; font-size:9px; font-weight:700;">N</div>
+              <div style="flex:1;"><div style="font-size:11px; font-weight:700; color:var(--gray-900);">Nabila Azzahra</div><div style="font-size:9px; color:var(--gray-500);">07:05 WIB</div></div>
+              <span style="font-size:9px; font-weight:700; background:#ecfdf5; color:#065f46; padding:2px 7px; border-radius:50px;">✅ Hadir</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; padding:7px 10px; background:var(--white); border-radius:var(--radius-md); border:1px solid var(--gray-100);">
+              <div style="width:24px; height:24px; border-radius:50%; background:linear-gradient(135deg,#8b5cf6,#ec4899); color:white; display:flex; align-items:center; justify-content:center; font-size:9px; font-weight:700;">S</div>
+              <div style="flex:1;"><div style="font-size:11px; font-weight:700; color:var(--gray-900);">Siti Rahayu</div><div style="font-size:9px; color:var(--gray-500);">07:18 WIB</div></div>
+              <span style="font-size:9px; font-weight:700; background:#ecfdf5; color:#065f46; padding:2px 7px; border-radius:50px;">✅ Hadir</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; padding:7px 10px; background:#fffbeb; border-radius:var(--radius-md); border:1px solid #fde68a;">
+              <div style="width:24px; height:24px; border-radius:50%; background:linear-gradient(135deg,#f59e0b,#ef4444); color:white; display:flex; align-items:center; justify-content:center; font-size:9px; font-weight:700;">R</div>
+              <div style="flex:1;"><div style="font-size:11px; font-weight:700; color:var(--gray-900);">Rizky Darmawan</div><div style="font-size:9px; color:var(--gray-500);">Surat menyusul</div></div>
+              <span style="font-size:9px; font-weight:700; background:#fffbeb; color:#92400e; padding:2px 7px; border-radius:50px;">🤒 Sakit</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; padding:7px 10px; background:var(--blue-50); border-radius:var(--radius-md); border:1px solid var(--blue-100);">
+              <div style="width:24px; height:24px; border-radius:50%; background:linear-gradient(135deg,#06b6d4,#3b82f6); color:white; display:flex; align-items:center; justify-content:center; font-size:9px; font-weight:700;">D</div>
+              <div style="flex:1;"><div style="font-size:11px; font-weight:700; color:var(--gray-900);">Difa Kusuma</div><div style="font-size:9px; color:var(--gray-500);">Lomba OSN</div></div>
+              <span style="font-size:9px; font-weight:700; background:var(--blue-50); color:var(--blue-800); padding:2px 7px; border-radius:50px;">📝 Izin</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; padding:7px 10px; background:#fef2f2; border-radius:var(--radius-md); border:1px solid #fecaca;">
+              <div style="width:24px; height:24px; border-radius:50%; background:linear-gradient(135deg,#ef4444,#dc2626); color:white; display:flex; align-items:center; justify-content:center; font-size:9px; font-weight:700;">B</div>
+              <div style="flex:1;"><div style="font-size:11px; font-weight:700; color:var(--gray-900);">Budi Santoso</div><div style="font-size:9px; color:var(--gray-500);">Tidak ada keterangan</div></div>
+              <span style="font-size:9px; font-weight:700; background:#fef2f2; color:#991b1b; padding:2px 7px; border-radius:50px;">❌ Alpha</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<!-- ═══════════════════════════════ WORKFLOW SECTION ═══════════════════════════════ -->
+<section class="section workflow-section">
+  <div class="section-header">
+    <div class="section-badge">🚀 Alur Penggunaan</div>
+    <h2 class="section-title">Mulai dalam <span class="gradient-text">5 Langkah Mudah</span></h2>
+    <p class="section-subtitle">Setup sekolah dan mulai absensi hanya dalam hitungan menit</p>
+  </div>
+
+  <div class="workflow-flow">
+    <!-- Step 1: Sign Up -->
+    <div class="workflow-step">
+      <div class="workflow-card">
+        <div class="workflow-num">1</div>
+        <div class="workflow-icon" style="background:var(--blue-50);">📝</div>
+        <div class="workflow-card-title">Sign Up</div>
+        <div class="workflow-field"><span class="workflow-field-icon">✉️</span> Email address</div>
+        <div class="workflow-field"><span class="workflow-field-icon">👤</span> Username</div>
+        <div class="workflow-field"><span class="workflow-field-icon">🔒</span> Password</div>
+        <div class="workflow-field"><span class="workflow-field-icon">🔑</span> Confirm Password</div>
+        <div class="workflow-field"><span class="workflow-field-icon">📸</span> Photo Upload</div>
+      </div>
+    </div>
+
+    <div class="workflow-arrow">→</div>
+
+    <!-- Step 2: Login -->
+    <div class="workflow-step">
+      <div class="workflow-card">
+        <div class="workflow-num">2</div>
+        <div class="workflow-icon" style="background:#f0fdf4;">🔐</div>
+        <div class="workflow-card-title">Login</div>
+        <div class="workflow-field"><span class="workflow-field-icon">✉️</span> Email</div>
+        <div class="workflow-field"><span class="workflow-field-icon">🔒</span> Password</div>
+        <div class="workflow-field"><span class="workflow-field-icon">💾</span> Remember Me</div>
+        <div style="margin-top:12px; padding:8px 12px; background:var(--blue-600); color:white; border-radius:var(--radius-full); text-align:center; font-size:12px; font-weight:700; cursor:pointer;">Masuk →</div>
+      </div>
+    </div>
+
+    <div class="workflow-arrow">→</div>
+
+    <!-- Step 3: Pilih Role -->
+    <div class="workflow-step">
+      <div class="workflow-card active">
+        <div class="workflow-num">3</div>
+        <div class="workflow-icon" style="background:var(--blue-100);">👥</div>
+        <div class="workflow-card-title">Pilih Role</div>
+        <div class="workflow-role">
+          <div class="role-chip student">🎓<br>Siswa</div>
+          <div class="role-chip teacher">👩‍🏫<br>Guru</div>
+        </div>
+        <div style="margin-top:8px;">
+          <div class="role-chip admin" style="width:100%; text-align:center; padding:8px; display:flex; align-items:center; justify-content:center; gap:6px;">⚙️ Admin Sekolah</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="workflow-arrow">→</div>
+
+    <!-- Step 4: Masuk Sekolah -->
+    <div class="workflow-step">
+      <div class="workflow-card">
+        <div class="workflow-num">4</div>
+        <div class="workflow-icon" style="background:#fdf4ff;">🏫</div>
+        <div class="workflow-card-title">Masuk Sekolah</div>
+        <div style="background:var(--gray-50); border-radius:var(--radius-md); padding:12px; margin-bottom:8px; text-align:center; border:2px dashed var(--gray-200);">
+          <div style="font-size:24px; margin-bottom:4px;">📷</div>
+          <div style="font-size:11px; font-weight:600; color:var(--gray-600);">Scan QR Sekolah</div>
+        </div>
+        <div style="text-align:center; font-size:11px; color:var(--gray-500); margin-bottom:8px;">— atau —</div>
+        <div class="workflow-field"><span class="workflow-field-icon">🔢</span> 5 Digit Code</div>
+      </div>
+    </div>
+
+    <div class="workflow-arrow">→</div>
+
+    <!-- Step 5: Buat Sekolah (admin only) -->
+    <div class="workflow-step">
+      <div class="workflow-card">
+        <div class="workflow-num">5</div>
+        <div class="workflow-icon" style="background:#fffbeb;">🏗️</div>
+        <div class="workflow-card-title">Buat Sekolah</div>
+        <div class="workflow-field"><span class="workflow-field-icon">🏫</span> Nama Sekolah</div>
+        <div class="workflow-field"><span class="workflow-field-icon">🎓</span> Nama Universitas</div>
+        <div class="workflow-field"><span class="workflow-field-icon">🖼️</span> Logo Upload</div>
+        <div class="workflow-field"><span class="workflow-field-icon">📍</span> Alamat</div>
+        <div class="workflow-field"><span class="workflow-field-icon">📝</span> Deskripsi</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ CLASS DETAIL ═══════════════════════════════ -->
+<section class="section class-detail-section">
+  <div class="section-header">
+    <div class="section-badge">🏫 Detail Kelas</div>
+    <h2 class="section-title">Kelola Kelas dengan <span class="gradient-text">Mudah & Canggih</span></h2>
+    <p class="section-subtitle">QR code otomatis, daftar siswa real-time, dan manajemen lengkap</p>
+  </div>
+
+  <div class="class-detail-grid">
+    <div>
+      <div class="qr-card">
+        <div class="qr-placeholder">
+          <div style="display:grid; grid-template-columns:repeat(15,1fr); grid-template-rows:repeat(15,1fr); gap:1.5px; padding:12px; width:100%; height:100%;">
+            <!-- QR Code visual pattern -->
+            <script>
+              const pattern = [
+                [1,1,1,1,1,1,1,0,1,0,1,1,1,1,1],
+                [1,0,0,0,0,0,1,0,0,1,1,0,0,0,1],
+                [1,0,1,1,1,0,1,0,1,0,1,0,1,0,1],
+                [1,0,1,1,1,0,1,0,0,1,0,0,1,0,1],
+                [1,0,1,1,1,0,1,0,1,1,1,0,1,0,1],
+                [1,0,0,0,0,0,1,0,0,0,0,0,0,0,1],
+                [1,1,1,1,1,1,1,0,1,0,1,0,1,1,1],
+                [0,0,0,0,0,0,0,0,1,1,0,1,0,0,0],
+                [1,1,0,1,1,0,1,1,0,1,1,0,1,0,1],
+                [0,1,1,0,0,1,0,1,1,0,0,1,0,1,0],
+                [1,0,1,0,1,1,1,0,1,0,1,1,1,0,1],
+                [0,0,0,0,0,0,0,0,1,0,1,0,0,1,0],
+                [1,1,1,1,1,1,1,0,0,1,0,1,1,0,1],
+                [1,0,0,0,0,0,1,0,1,0,1,0,0,1,0],
+                [1,1,1,1,1,1,1,0,0,1,1,0,1,0,1],
+              ];
+              document.write(pattern.flat().map(v => `<div style="background:${v?'white':'transparent'};border-radius:1px;"></div>`).join(''));
+            </script>
+          </div>
+        </div>
+        <div class="class-code">AX7K2</div>
+        <div class="class-code-label">Kode Kelas Unik • XII IPA 1</div>
+        <div class="qr-actions">
+          <button class="btn-outline" onclick="showModal('Download QR Code','QR Code kelas XII IPA 1 sedang didownload ke perangkat kamu!','📥')">📥 Download</button>
+          <button class="btn-outline" onclick="showModal('Link Disalin!','Link absensi berhasil disalin ke clipboard. Bagikan ke siswa!','🔗')">🔗 Share</button>
+          <button class="btn-primary" style="padding:9px 20px; font-size:12px;" onclick="showModal('Kode Baru Dibuat!','Kode kelas baru: B3N9M — berlaku 24 jam.','🔄')">🔄 Refresh</button>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="class-tabs">
+        <div class="class-tab active">Overview</div>
+        <div class="class-tab">Siswa</div>
+        <div class="class-tab">Absensi</div>
+        <div class="class-tab">Tugas</div>
+        <div class="class-tab">Chat</div>
+        <div class="class-tab">Settings</div>
+      </div>
+
+      <div class="students-list">
+        <!-- Student rows -->
+        <div class="student-row">
+          <div class="student-avatar" style="background:linear-gradient(135deg,#f59e0b,#d97706)">N</div>
+          <div class="student-info">
+            <div class="student-name">Nabila Azzahra</div>
+            <div class="student-meta">
+              <span>No. 01</span>
+              <span>•</span>
+              <span>XII IPA 1</span>
+            </div>
+          </div>
+          <div class="xp-bar-wrap">
+            <div class="xp-bar"><div class="xp-fill" style="width:82%"></div></div>
+            <div class="xp-text">1,240 XP</div>
+          </div>
+          <span class="level-badge">⚡ Jenius!</span>
+          <div class="status-dot hadir"></div>
+        </div>
+
+        <div class="student-row">
+          <div class="student-avatar" style="background:linear-gradient(135deg,#3b82f6,#6366f1)">A</div>
+          <div class="student-info">
+            <div class="student-name">Aldo Permana</div>
+            <div class="student-meta"><span>No. 02</span><span>•</span><span>XII IPA 1</span></div>
+          </div>
+          <div class="xp-bar-wrap">
+            <div class="xp-bar"><div class="xp-fill" style="width:65%"></div></div>
+            <div class="xp-text">987 XP</div>
+          </div>
+          <span class="level-badge">🔥 Pintar</span>
+          <div class="status-dot hadir"></div>
+        </div>
+
+        <div class="student-row">
+          <div class="student-avatar" style="background:linear-gradient(135deg,#ef4444,#dc2626)">R</div>
+          <div class="student-info">
+            <div class="student-name">Rizky Darmawan</div>
+            <div class="student-meta"><span>No. 03</span><span>•</span><span>XII IPA 1</span></div>
+          </div>
+          <div class="xp-bar-wrap">
+            <div class="xp-bar"><div class="xp-fill" style="width:50%"></div></div>
+            <div class="xp-text">756 XP</div>
+          </div>
+          <span class="level-badge">📚 Lumayan Pintar</span>
+          <div class="status-dot sakit"></div>
+        </div>
+
+        <div class="student-row">
+          <div class="student-avatar" style="background:linear-gradient(135deg,#8b5cf6,#ec4899)">S</div>
+          <div class="student-info">
+            <div class="student-name">Siti Rahayu</div>
+            <div class="student-meta"><span>No. 04</span><span>•</span><span>XII IPA 1</span></div>
+          </div>
+          <div class="xp-bar-wrap">
+            <div class="xp-bar"><div class="xp-fill" style="width:35%"></div></div>
+            <div class="xp-text">430 XP</div>
+          </div>
+          <span class="level-badge">👍 Ok Lah</span>
+          <div class="status-dot izin"></div>
+        </div>
+
+        <div class="student-row">
+          <div class="student-avatar" style="background:linear-gradient(135deg,#06b6d4,#0284c7)">D</div>
+          <div class="student-info">
+            <div class="student-name">Difa Kusuma</div>
+            <div class="student-meta"><span>No. 05</span><span>•</span><span>XII IPA 1</span></div>
+          </div>
+          <div class="xp-bar-wrap">
+            <div class="xp-bar"><div class="xp-fill" style="width:18%"></div></div>
+            <div class="xp-text">190 XP</div>
+          </div>
+          <span class="level-badge">🌱 Amatir</span>
+          <div class="status-dot hadir"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ ATTENDANCE TABLE ═══════════════════════════════ -->
+<section class="section table-section">
+  <div class="section-header">
+    <div class="section-badge">📋 Data Absensi</div>
+    <h2 class="section-title">Tabel <span class="gradient-text">Kehadiran Lengkap</span></h2>
+    <p class="section-subtitle">Monitor kehadiran semua siswa secara real-time dengan filter dan pencarian cepat</p>
+  </div>
+
+  <div class="big-table-wrap">
+    <div class="table-toolbar">
+      <div class="table-title">Data Absensi — Juni 2026</div>
+      <div class="search-input">
+        🔍 <span style="color:var(--gray-400);">Cari siswa atau kelas...</span>
+      </div>
+      <div class="filter-chips">
+        <button class="filter-chip active">Semua</button>
+        <button class="filter-chip" style="color:#065f46;">✅ Hadir</button>
+        <button class="filter-chip" style="color:#92400e;">🤒 Sakit</button>
+        <button class="filter-chip" style="color:var(--blue-700);">📝 Izin</button>
+        <button class="filter-chip" style="color:#991b1b;">❌ Alpha</button>
+      </div>
+    </div>
+
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:48px;">No</th>
+            <th>Nama Siswa</th>
+            <th>Kelas</th>
+            <th>Status Kehadiran</th>
+            <th>Total Hadir</th>
+            <th>XP</th>
+            <th>Level</th>
+            <th>Aktivitas Terakhir</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td style="color:var(--gray-400); font-weight:600; font-size:12px;">01</td>
+            <td><div class="td-student"><div class="td-avatar" style="background:linear-gradient(135deg,#f59e0b,#d97706)">N</div><div><div class="td-name">Nabila Azzahra</div><div class="td-sub">nabila@student.sch.id</div></div></div></td>
+            <td><span style="font-size:12px; font-weight:600;">XII IPA 1</span></td>
+            <td><span class="att-badge hadir">✅ Hadir</span></td>
+            <td><span style="font-weight:700; color:var(--gray-700);">28/30</span> <span style="color:var(--emerald-500); font-size:11px;">93.3%</span></td>
+            <td><span class="td-xp">1,240</span></td>
+            <td><span class="td-level">⚡ Jenius!</span></td>
+            <td><span style="font-size:12px; color:var(--gray-500);">5 min lalu</span></td>
+          </tr>
+          <tr>
+            <td style="color:var(--gray-400); font-weight:600; font-size:12px;">02</td>
+            <td><div class="td-student"><div class="td-avatar" style="background:linear-gradient(135deg,#3b82f6,#6366f1)">A</div><div><div class="td-name">Aldo Permana</div><div class="td-sub">aldo@student.sch.id</div></div></div></td>
+            <td><span style="font-size:12px; font-weight:600;">XII IPA 1</span></td>
+            <td><span class="att-badge hadir">✅ Hadir</span></td>
+            <td><span style="font-weight:700; color:var(--gray-700);">27/30</span> <span style="color:var(--emerald-500); font-size:11px;">90%</span></td>
+            <td><span class="td-xp">987</span></td>
+            <td><span class="td-level">🔥 Pintar</span></td>
+            <td><span style="font-size:12px; color:var(--gray-500);">12 min lalu</span></td>
+          </tr>
+          <tr>
+            <td style="color:var(--gray-400); font-weight:600; font-size:12px;">03</td>
+            <td><div class="td-student"><div class="td-avatar" style="background:linear-gradient(135deg,#ef4444,#dc2626)">R</div><div><div class="td-name">Rizky Darmawan</div><div class="td-sub">rizky@student.sch.id</div></div></div></td>
+            <td><span style="font-size:12px; font-weight:600;">XII IPA 1</span></td>
+            <td><span class="att-badge sakit">🤒 Sakit</span></td>
+            <td><span style="font-weight:700; color:var(--gray-700);">24/30</span> <span style="color:var(--amber-500); font-size:11px;">80%</span></td>
+            <td><span class="td-xp">756</span></td>
+            <td><span class="td-level">📚 Lumayan Pintar</span></td>
+            <td><span style="font-size:12px; color:var(--gray-500);">2 jam lalu</span></td>
+          </tr>
+          <tr>
+            <td style="color:var(--gray-400); font-weight:600; font-size:12px;">04</td>
+            <td><div class="td-student"><div class="td-avatar" style="background:linear-gradient(135deg,#8b5cf6,#ec4899)">S</div><div><div class="td-name">Siti Rahayu</div><div class="td-sub">siti@student.sch.id</div></div></div></td>
+            <td><span style="font-size:12px; font-weight:600;">XII IPA 2</span></td>
+            <td><span class="att-badge izin">📝 Izin</span></td>
+            <td><span style="font-weight:700; color:var(--gray-700);">26/30</span> <span style="color:var(--emerald-500); font-size:11px;">86.7%</span></td>
+            <td><span class="td-xp">430</span></td>
+            <td><span class="td-level">👍 Ok Lah</span></td>
+            <td><span style="font-size:12px; color:var(--gray-500);">1 hari lalu</span></td>
+          </tr>
+          <tr>
+            <td style="color:var(--gray-400); font-weight:600; font-size:12px;">05</td>
+            <td><div class="td-student"><div class="td-avatar" style="background:linear-gradient(135deg,#ef4444,#7f1d1d)">B</div><div><div class="td-name">Budi Santoso</div><div class="td-sub">budi@student.sch.id</div></div></div></td>
+            <td><span style="font-size:12px; font-weight:600;">XII IPS 1</span></td>
+            <td><span class="att-badge alpha">❌ Alpha</span></td>
+            <td><span style="font-weight:700; color:var(--gray-700);">18/30</span> <span style="color:var(--red-500); font-size:11px;">60%</span></td>
+            <td><span class="td-xp" style="color:var(--red-500);">125</span></td>
+            <td><span class="td-level">🌱 Amatir</span></td>
+            <td><span style="font-size:12px; color:var(--gray-500);">3 hari lalu</span></td>
+          </tr>
+          <tr>
+            <td style="color:var(--gray-400); font-weight:600; font-size:12px;">06</td>
+            <td><div class="td-student"><div class="td-avatar" style="background:linear-gradient(135deg,#10b981,#059669)">F</div><div><div class="td-name">Farhan Maulana</div><div class="td-sub">farhan@student.sch.id</div></div></div></td>
+            <td><span style="font-size:12px; font-weight:600;">XII IPS 1</span></td>
+            <td><span class="att-badge hadir">✅ Hadir</span></td>
+            <td><span style="font-weight:700; color:var(--gray-700);">29/30</span> <span style="color:var(--emerald-500); font-size:11px;">96.7%</span></td>
+            <td><span class="td-xp">1,890</span></td>
+            <td><span class="td-level">🚀 Peak!!!</span></td>
+            <td><span style="font-size:12px; color:var(--gray-500);">Baru saja</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div style="display:flex; align-items:center; justify-content:space-between; padding:14px 24px; border-top:1px solid var(--gray-100);">
+      <span style="font-size:12px; color:var(--gray-500);">Menampilkan 6 dari 347 siswa</span>
+      <div style="display:flex; gap:4px;">
+        <button class="btn-outline" style="padding:6px 14px; font-size:12px;">← Prev</button>
+        <button style="padding:6px 12px; background:var(--blue-600); color:white; border:none; border-radius:var(--radius-sm); font-size:12px; font-weight:600; cursor:pointer;">1</button>
+        <button class="btn-outline" style="padding:6px 12px; font-size:12px;">2</button>
+        <button class="btn-outline" style="padding:6px 12px; font-size:12px;">3</button>
+        <button class="btn-outline" style="padding:6px 14px; font-size:12px;">Next →</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ GROUP CHAT ═══════════════════════════════ -->
+<section class="section chat-section">
+  <div class="section-header">
+    <div class="section-badge">💬 Group Chat</div>
+    <h2 class="section-title">Komunikasi Kelas <span style="background:linear-gradient(90deg,#a5b4fc,#34d399); -webkit-background-clip:text; -webkit-text-fill-color:transparent; background-clip:text;">Real-time</span></h2>
+    <p class="section-subtitle">Platform chat terintegrasi untuk guru dan siswa, powered by Firebase</p>
+  </div>
+
+  <div class="discord-ui">
+    <!-- Server list -->
+    <div class="discord-servers">
+      <div class="discord-server-icon active">HA</div>
+      <div style="width:30px; height:1px; background:rgba(255,255,255,.1); margin:4px 0;"></div>
+      <div class="discord-server-icon">S1</div>
+      <div class="discord-server-icon">UN</div>
+      <div class="discord-server-icon" style="font-size:20px;">＋</div>
+    </div>
+
+    <!-- Channels -->
+    <div class="discord-channels">
+      <div class="discord-server-name">SMA Negeri 1 Jkt</div>
+      <div class="discord-category">Kelas</div>
+      <div class="discord-channel active"><span class="discord-channel-icon">#</span> XII IPA 1</div>
+      <div class="discord-channel"><span class="discord-channel-icon">#</span> XII IPA 2</div>
+      <div class="discord-channel"><span class="discord-channel-icon">#</span> XII IPS 1</div>
+      <div class="discord-channel"><span class="discord-channel-icon">#</span> XI IPA 1</div>
+      <div class="discord-category">Guru</div>
+      <div class="discord-channel"><span class="discord-channel-icon">📌</span> pengumuman</div>
+      <div class="discord-channel"><span class="discord-channel-icon">👩‍🏫</span> ruang-guru</div>
+      <div class="discord-category">Voice</div>
+      <div class="discord-channel"><span class="discord-channel-icon">🔊</span> Kelas Virtual 1</div>
+    </div>
+
+    <!-- Chat -->
+    <div class="discord-chat">
+      <div class="discord-chat-header">
+        <span style="color:rgba(255,255,255,.5); font-size:16px;">#</span>
+        <div>
+          <div class="discord-chat-title">XII IPA 1</div>
+          <div class="discord-chat-sub">32 anggota</div>
+        </div>
+        <div class="discord-online" style="margin-left:auto;"></div>
+        <span style="font-size:11px; color:rgba(255,255,255,.4);">5 online</span>
+      </div>
+
+      <div class="discord-messages" id="discord-main-chat">
+        <div class="discord-msg">
+          <div class="discord-msg-avatar" style="background:linear-gradient(135deg,#10b981,#059669)">BS</div>
+          <div class="discord-msg-body">
+            <div class="discord-msg-header">
+              <span class="discord-msg-name">Bu Sari</span>
+              <span class="discord-msg-role">👩‍🏫 Wali Kelas</span>
+              <span class="discord-msg-time">Hari ini pukul 07:00</span>
+            </div>
+            <div class="discord-msg-text">Selamat pagi anak-anak! 🌟 Jangan lupa absen sebelum jam 07:30 ya. Yang belum hadir harap konfirmasi.</div>
+          </div>
+        </div>
+
+        <div class="discord-msg">
+          <div class="discord-msg-avatar" style="background:linear-gradient(135deg,#f59e0b,#d97706)">NA</div>
+          <div class="discord-msg-body">
+            <div class="discord-msg-header">
+              <span class="discord-msg-name">Nabila A.</span>
+              <span class="discord-msg-time">07:05</span>
+            </div>
+            <div class="discord-msg-text">Siap Bu! Sudah scan QR ✅ XP saya naik jadi 1,240 nih hehe 😊</div>
+          </div>
+        </div>
+
+        <div class="discord-msg">
+          <div class="discord-msg-avatar" style="background:linear-gradient(135deg,#3b82f6,#6366f1)">AP</div>
+          <div class="discord-msg-body">
+            <div class="discord-msg-header">
+              <span class="discord-msg-name">Aldo P.</span>
+              <span class="discord-msg-time">07:12</span>
+            </div>
+            <div class="discord-msg-text">Bu, Rizky bilang sakit. Katanya demam. Nanti surat menyusul ya Bu 🙏</div>
+          </div>
+        </div>
+
+        <div class="discord-msg">
+          <div class="discord-msg-avatar" style="background:linear-gradient(135deg,#10b981,#059669)">BS</div>
+          <div class="discord-msg-body">
+            <div class="discord-msg-header">
+              <span class="discord-msg-name">Bu Sari</span>
+              <span class="discord-msg-role">👩‍🏫 Wali Kelas</span>
+              <span class="discord-msg-time">07:15</span>
+            </div>
+            <div class="discord-msg-text">Baik, tolong sampaikan ke Rizky untuk istirahat yang baik ya. Surat keterangan dokter dikumpulkan maksimal 3 hari. 📋</div>
+          </div>
+        </div>
+
+        <div class="discord-msg">
+          <div class="discord-msg-avatar" style="background:linear-gradient(135deg,#8b5cf6,#ec4899)">SR</div>
+          <div class="discord-msg-body">
+            <div class="discord-msg-header">
+              <span class="discord-msg-name">Siti R.</span>
+              <span class="discord-msg-time">07:28</span>
+            </div>
+            <div class="discord-msg-text">Bu, saya izin terlambat karena ada kegiatan OSN. Sudah izin ke TU juga 📚</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="typing-indicator">
+        <div class="typing-dots">
+          <div class="typing-dot"></div>
+          <div class="typing-dot"></div>
+          <div class="typing-dot"></div>
+        </div>
+        <span>Farhan sedang mengetik...</span>
+      </div>
+
+      <div class="discord-input-area">
+        <input class="discord-input discord-input-mobile" id="discord-msg-input" placeholder="Kirim pesan ke #XII IPA 1" />
+        <button class="discord-send-btn" onclick="
+          const input = document.getElementById('discord-msg-input');
+          const text = input.value.trim();
+          if(!text) return;
+          const msgs = document.getElementById('discord-main-chat');
+          const d = document.createElement('div');
+          d.className = 'discord-msg';
+          d.innerHTML = '<div class=\'discord-msg-avatar\' style=\'background:linear-gradient(135deg,#3b82f6,#6366f1)\'>Anda</div><div class=\'discord-msg-body\'><div class=\'discord-msg-header\'><span class=\'discord-msg-name\'>Anda</span><span class=\'discord-msg-time\'>' + new Date().toLocaleTimeString('id-ID',{hour:'2-digit',minute:'2-digit'}) + '</span></div><div class=\'discord-msg-text\'>' + text + '</div></div>';
+          msgs.appendChild(d);
+          msgs.scrollTop = msgs.scrollHeight;
+          input.value = '';
+          if(window.__fb) window.sendChatMsg(text, 'User', 'student');
+        ">➤</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ XP SYSTEM ═══════════════════════════════ -->
+<section class="section xp-section">
+  <div class="section-header">
+    <div class="section-badge">⚡ XP & Level System</div>
+    <h2 class="section-title">Gamifikasi <span style="background:linear-gradient(90deg,#fbbf24,#f59e0b); -webkit-background-clip:text; -webkit-text-fill-color:transparent; background-clip:text;">Pembelajaran</span></h2>
+    <p class="section-subtitle">Sistem level & XP yang memotivasi siswa untuk terus aktif dan berprestasi</p>
+  </div>
+
+  <div class="xp-levels-grid">
+    <div class="level-card">
+      <div class="level-icon">🌱</div>
+      <div class="level-name">Amatir</div>
+      <div class="level-range">0 – 125 XP</div>
+      <div class="level-xp">Level 1</div>
+    </div>
+    <div class="level-card">
+      <div class="level-icon">👍</div>
+      <div class="level-name">Ok Lah</div>
+      <div class="level-range">126 – 250 XP</div>
+      <div class="level-xp">Level 2</div>
+    </div>
+    <div class="level-card">
+      <div class="level-icon">📚</div>
+      <div class="level-name">Lumayan Pintar</div>
+      <div class="level-range">251 – 375 XP</div>
+      <div class="level-xp">Level 3</div>
+    </div>
+    <div class="level-card">
+      <div class="level-icon">🔥</div>
+      <div class="level-name">Pintar</div>
+      <div class="level-range">376 – 777 XP</div>
+      <div class="level-xp">Level 4</div>
+    </div>
+    <div class="level-card">
+      <div class="level-icon">⚡</div>
+      <div class="level-name">Jenius!</div>
+      <div class="level-range">778 – 1,500 XP</div>
+      <div class="level-xp">Level 5</div>
+    </div>
+    <div class="level-card">
+      <div class="level-icon">🚀</div>
+      <div class="level-name">Peak!!!</div>
+      <div class="level-range">1,501 – 2,999 XP</div>
+      <div class="level-xp">Level 6</div>
+    </div>
+    <div class="level-card">
+      <div class="level-icon">😎</div>
+      <div class="level-name">Chill</div>
+      <div class="level-range">3,000 – 7,777 XP</div>
+      <div class="level-xp">Level 7</div>
+    </div>
+    <div class="level-card owner">
+      <div class="owner-badge">👑 OWNER</div>
+      <div class="level-icon">👑</div>
+      <div class="level-name">Own</div>
+      <div class="level-range">Admin • Pembuat Platform</div>
+      <div class="level-xp">∞ XP</div>
+    </div>
+  </div>
+
+  <div class="xp-rules-grid">
+    <div class="xp-rule-card">
+      <div class="xp-rule-icon">✅</div>
+      <div class="xp-rule-title">Hadir Normal</div>
+      <div class="xp-rule-desc">XP didapat setiap kali siswa hadir tepat waktu</div>
+      <span class="xp-rule-value plus">+5 XP</span>
+    </div>
+    <div class="xp-rule-card">
+      <div class="xp-rule-icon">🌟</div>
+      <div class="xp-rule-title">Perfect Attendance</div>
+      <div class="xp-rule-desc">Bonus XP untuk kehadiran sempurna selama satu minggu</div>
+      <span class="xp-rule-value plus">+25 XP</span>
+    </div>
+    <div class="xp-rule-card">
+      <div class="xp-rule-icon">📝</div>
+      <div class="xp-rule-title">Nilai Tugas</div>
+      <div class="xp-rule-desc">Nilai langsung dikonversi menjadi XP (nilai 90 = 90 XP)</div>
+      <span class="xp-rule-value special">Nilai = XP</span>
+    </div>
+    <div class="xp-rule-card">
+      <div class="xp-rule-icon">⚡</div>
+      <div class="xp-rule-title">Submit Cepat</div>
+      <div class="xp-rule-desc">Bonus untuk pengumpulan tugas sebelum deadline</div>
+      <span class="xp-rule-value plus">+10 s/d +50 XP</span>
+    </div>
+    <div class="xp-rule-card">
+      <div class="xp-rule-icon">⏰</div>
+      <div class="xp-rule-title">Terlambat Submit</div>
+      <div class="xp-rule-desc">Penalti untuk pengumpulan tugas setelah deadline</div>
+      <span class="xp-rule-value minus">-5 s/d -50 XP</span>
+    </div>
+    <div class="xp-rule-card">
+      <div class="xp-rule-icon">🏆</div>
+      <div class="xp-rule-title">Achievement Bonus</div>
+      <div class="xp-rule-desc">XP bonus untuk pencapaian khusus & prestasi</div>
+      <span class="xp-rule-value special">+100 XP</span>
+    </div>
+  </div>
+
+  <!-- Badges -->
+  <div style="text-align:center; margin-top:48px;">
+    <h3 style="font-size:20px; font-weight:800; color:white; margin-bottom:24px;">🏅 Badge & Achievement</h3>
+    <div class="badges-grid">
+      <div class="badge-item"><div class="badge-emoji">📅</div><div class="badge-name">Rajin Hadir</div></div>
+      <div class="badge-item"><div class="badge-emoji">⚡</div><div class="badge-name">Tugas Kilat</div></div>
+      <div class="badge-item"><div class="badge-emoji">💯</div><div class="badge-name">Nilai Sempurna</div></div>
+      <div class="badge-item"><div class="badge-emoji">💬</div><div class="badge-name">Aktif Diskusi</div></div>
+      <div class="badge-item"><div class="badge-emoji">❤️</div><div class="badge-name">Guru Favorit</div></div>
+      <div class="badge-item"><div class="badge-emoji">👑</div><div class="badge-name">Raja XP</div></div>
+      <div class="badge-item"><div class="badge-emoji">🌟</div><div class="badge-name">Legend</div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ LEADERBOARD ═══════════════════════════════ -->
+<section class="section leaderboard-section">
+  <div class="section-header">
+    <div class="section-badge">🏆 Leaderboard</div>
+    <h2 class="section-title">Papan <span class="gradient-text">Peringkat</span></h2>
+    <p class="section-subtitle">Ranking XP, kehadiran, guru, dan kelas terbaik</p>
+  </div>
+
+  <div class="leaderboard-grid">
+    <!-- Top XP -->
+    <div class="leaderboard-card">
+      <div class="leaderboard-header">
+        <div class="leaderboard-title">⚡ Top XP</div>
+        <div class="leaderboard-sub">Siswa dengan XP tertinggi</div>
+      </div>
+      <div class="leaderboard-item">
+        <div class="lb-rank gold">1</div>
+        <div class="lb-avatar" style="background:linear-gradient(135deg,#f59e0b,#d97706)">N</div>
+        <div class="lb-info"><div class="lb-name">Nabila Azzahra</div><div class="lb-sub">XII IPA 1 • Jenius!</div></div>
+        <div class="lb-score">1,240</div>
+      </div>
+      <div class="leaderboard-item">
+        <div class="lb-rank silver">2</div>
+        <div class="lb-avatar" style="background:linear-gradient(135deg,#10b981,#059669)">F</div>
+        <div class="lb-info"><div class="lb-name">Farhan Maulana</div><div class="lb-sub">XII IPS 1 • Peak!!!</div></div>
+        <div class="lb-score">1,890</div>
+      </div>
+      <div class="leaderboard-item">
+        <div class="lb-rank bronze">3</div>
+        <div class="lb-avatar" style="background:linear-gradient(135deg,#3b82f6,#6366f1)">A</div>
+        <div class="lb-info"><div class="lb-name">Aldo Permana</div><div class="lb-sub">XII IPA 1 • Pintar</div></div>
+        <div class="lb-score">987</div>
+      </div>
+      <div class="leaderboard-item">
+        <div class="lb-rank other">4</div>
+        <div class="lb-avatar" style="background:linear-gradient(135deg,#8b5cf6,#ec4899)">C</div>
+        <div class="lb-info"><div class="lb-name">Clara Kusuma</div><div class="lb-sub">XI IPA 3 • Lumayan Pintar</div></div>
+        <div class="lb-score">756</div>
+      </div>
+      <div class="leaderboard-item">
+        <div class="lb-rank other">5</div>
+        <div class="lb-avatar" style="background:linear-gradient(135deg,#06b6d4,#0284c7)">D</div>
+        <div class="lb-info"><div class="lb-name">Difa Kusuma</div><div class="lb-sub">XII IPA 1 • Ok Lah</div></div>
+        <div class="lb-score">430</div>
+      </div>
+    </div>
+
+    <!-- Top Attendance -->
+    <div class="leaderboard-card">
+      <div class="leaderboard-header green">
+        <div class="leaderboard-title">✅ Top Kehadiran</div>
+        <div class="leaderboard-sub">Siswa paling rajin hadir</div>
+      </div>
+      <div class="leaderboard-item">
+        <div class="lb-rank gold">1</div>
+        <div class="lb-avatar" style="background:linear-gradient(135deg,#10b981,#059669)">F</div>
+        <div class="lb-info"><div class="lb-name">Farhan Maulana</div><div class="lb-sub">29/30 hari • 96.7%</div></div>
+        <div class="lb-score" style="color:var(--emerald-500);">96.7%</div>
+      </div>
+      <div class="leaderboard-item">
+        <div class="lb-rank silver">2</div>
+        <div class="lb-avatar" style="background:linear-gradient(135deg,#f59e0b,#d97706)">N</div>
+        <div class="lb-info"><div class="lb-name">Nabila Azzahra</div><div class="lb-sub">28/30 hari • 93.3%</div></div>
+        <div class="lb-score" style="color:var(--emerald-500);">93.3%</div>
+      </div>
+      <div class="leaderboard-item">
+        <div class="lb-rank bronze">3</div>
+        <div class="lb-avatar" style="background:linear-gradient(135deg,#3b82f6,#6366f1)">A</div>
+        <div class="lb-info"><div class="lb-name">Aldo Permana</div><div class="lb-sub">27/30 hari • 90%</div></div>
+        <div class="lb-score" style="color:var(--emerald-500);">90%</div>
+      </div>
+      <div class="leaderboard-item">
+        <div class="lb-rank other">4</div>
+        <div class="lb-avatar" style="background:linear-gradient(135deg,#8b5cf6,#ec4899)">S</div>
+        <div class="lb-info"><div class="lb-name">Siti Rahayu</div><div class="lb-sub">26/30 hari • 86.7%</div></div>
+        <div class="lb-score" style="color:var(--amber-500);">86.7%</div>
+      </div>
+      <div class="leaderboard-item">
+        <div class="lb-rank other">5</div>
+        <div class="lb-avatar" style="background:linear-gradient(135deg,#ef4444,#dc2626)">R</div>
+        <div class="lb-info"><div class="lb-name">Rizky Darmawan</div><div class="lb-sub">24/30 hari • 80%</div></div>
+        <div class="lb-score" style="color:var(--amber-500);">80%</div>
+      </div>
+    </div>
+
+    <!-- Top Classes -->
+    <div class="leaderboard-card">
+      <div class="leaderboard-header amber">
+        <div class="leaderboard-title">🏫 Top Kelas</div>
+        <div class="leaderboard-sub">Kelas dengan performa terbaik</div>
+      </div>
+      <div class="leaderboard-item">
+        <div class="lb-rank gold">1</div>
+        <div class="lb-avatar" style="background:linear-gradient(135deg,#f59e0b,#d97706); border-radius:8px;">📚</div>
+        <div class="lb-info"><div class="lb-name">XII IPA 2</div><div class="lb-sub">Rata-rata kehadiran 97%</div></div>
+        <div class="lb-score" style="color:var(--amber-500);">97%</div>
+      </div>
+      <div class="leaderboard-item">
+        <div class="lb-rank silver">2</div>
+        <div class="lb-avatar" style="background:linear-gradient(135deg,#6366f1,#8b5cf6); border-radius:8px;">📖</div>
+        <div class="lb-info"><div class="lb-name">XII IPA 1</div><div class="lb-sub">Rata-rata kehadiran 94%</div></div>
+        <div class="lb-score" style="color:var(--amber-500);">94%</div>
+      </div>
+      <div class="leaderboard-item">
+        <div class="lb-rank bronze">3</div>
+        <div class="lb-avatar" style="background:linear-gradient(135deg,#10b981,#059669); border-radius:8px;">🎓</div>
+        <div class="lb-info"><div class="lb-name">XI IPA 3</div><div class="lb-sub">Rata-rata kehadiran 91%</div></div>
+        <div class="lb-score" style="color:var(--amber-500);">91%</div>
+      </div>
+      <div class="leaderboard-item">
+        <div class="lb-rank other">4</div>
+        <div class="lb-avatar" style="background:linear-gradient(135deg,#3b82f6,#6366f1); border-radius:8px;">✨</div>
+        <div class="lb-info"><div class="lb-name">XII IPS 1</div><div class="lb-sub">Rata-rata kehadiran 88%</div></div>
+        <div class="lb-score" style="color:var(--amber-500);">88%</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ ANALYTICS ═══════════════════════════════ -->
+<section class="section analytics-section">
+  <div class="section-header">
+    <div class="section-badge">📊 Analytics</div>
+    <h2 class="section-title">Analitik <span class="gradient-text">Mendalam</span></h2>
+    <p class="section-subtitle">Visualisasi data kehadiran, XP, dan performa akademik secara komprehensif</p>
+  </div>
+
+  <div class="analytics-grid">
+    <!-- Attendance Chart -->
+    <div class="chart-card">
+      <div class="chart-card-header">
+        <div><div class="chart-card-title">📈 Kehadiran Bulanan</div><div class="chart-card-sub">Trend kehadiran 6 bulan terakhir</div></div>
+        <div class="chart-period-btns">
+          <button class="period-btn">7H</button>
+          <button class="period-btn active">1B</button>
+          <button class="period-btn">3B</button>
+          <button class="period-btn">1T</button>
+        </div>
+      </div>
+      <div style="position:relative; height:220px;">
+        <canvas id="attendanceChart" role="img" aria-label="Chart kehadiran 6 bulan"></canvas>
+      </div>
+    </div>
+
+    <!-- XP Distribution -->
+    <div class="chart-card">
+      <div class="chart-card-header">
+        <div><div class="chart-card-title">⚡ Distribusi XP</div><div class="chart-card-sub">Sebaran level siswa</div></div>
+      </div>
+      <div style="position:relative; height:220px;">
+        <canvas id="xpDonut" role="img" aria-label="Distribusi XP siswa"></canvas>
+      </div>
+    </div>
+
+    <!-- Heatmap -->
+    <div class="chart-card">
+      <div class="chart-card-header">
+        <div><div class="chart-card-title">🗓️ Heatmap Kehadiran</div><div class="chart-card-sub">Intensitas kehadiran per hari</div></div>
+      </div>
+      <div style="padding:8px 0;">
+        <div style="display:flex; gap:4px; margin-bottom:6px;">
+          <span style="font-size:10px; color:var(--gray-500); width:24px;">Sen</span>
+          <div class="heatmap-row" id="heatmap-row-1"></div>
+        </div>
+        <div style="display:flex; gap:4px; margin-bottom:6px;">
+          <span style="font-size:10px; color:var(--gray-500); width:24px;">Sel</span>
+          <div class="heatmap-row" id="heatmap-row-2"></div>
+        </div>
+        <div style="display:flex; gap:4px; margin-bottom:6px;">
+          <span style="font-size:10px; color:var(--gray-500); width:24px;">Rab</span>
+          <div class="heatmap-row" id="heatmap-row-3"></div>
+        </div>
+        <div style="display:flex; gap:4px; margin-bottom:6px;">
+          <span style="font-size:10px; color:var(--gray-500); width:24px;">Kam</span>
+          <div class="heatmap-row" id="heatmap-row-4"></div>
+        </div>
+        <div style="display:flex; gap:4px;">
+          <span style="font-size:10px; color:var(--gray-500); width:24px;">Jum</span>
+          <div class="heatmap-row" id="heatmap-row-5"></div>
+        </div>
+        <div style="display:flex; align-items:center; gap:6px; margin-top:12px;">
+          <span style="font-size:10px; color:var(--gray-500);">Sedikit</span>
+          <div class="heatmap-cell l0"></div>
+          <div class="heatmap-cell l1"></div>
+          <div class="heatmap-cell l2"></div>
+          <div class="heatmap-cell l3"></div>
+          <div class="heatmap-cell l4"></div>
+          <span style="font-size:10px; color:var(--gray-500);">Banyak</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bar Chart -->
+    <div class="chart-card">
+      <div class="chart-card-header">
+        <div><div class="chart-card-title">📊 XP Per Kelas</div><div class="chart-card-sub">Perbandingan total XP antar kelas</div></div>
+      </div>
+      <div style="position:relative; height:220px;">
+        <canvas id="xpBarChart" role="img" aria-label="XP per kelas"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <!-- Export -->
+  <div style="margin-top:40px;">
+    <h3 style="font-size:16px; font-weight:800; color:var(--gray-900); margin-bottom:16px;">📤 Export Data</h3>
+    <div class="export-row">
+      <button class="export-btn" onclick="showModal('Export PDF','Laporan absensi Juni 2026 sedang disiapkan dan akan segera didownload.','📄')">
+        <div class="export-icon" style="background:#fef2f2;">📄</div>
+        <div><div class="export-label">Export PDF</div><div class="export-sub">Laporan lengkap siap cetak</div></div>
+      </button>
+      <button class="export-btn" onclick="showModal('Export Excel','File Excel dengan data 347 siswa sedang digenerate.','📊')">
+        <div class="export-icon" style="background:#f0fdf4;">📊</div>
+        <div><div class="export-label">Export Excel</div><div class="export-sub">Data mentah untuk analisis</div></div>
+      </button>
+      <button class="export-btn" onclick="showModal('Export CSV','File CSV siap didownload. Kompatibel dengan Google Sheets.','📋')">
+        <div class="export-icon" style="background:#eff6ff;">📋</div>
+        <div><div class="export-label">Export CSV</div><div class="export-sub">Format universal & ringan</div></div>
+      </button>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ TECH STACK ═══════════════════════════════ -->
+<section class="section tech-section">
+  <div class="section-header">
+    <div class="section-badge">⚙️ Tech Stack</div>
+    <h2 class="section-title">Dibangun dengan <span class="gradient-text">Teknologi Terkini</span></h2>
+    <p class="section-subtitle">Stack teknologi modern yang cepat, aman, dan skalabel untuk ribuan pengguna</p>
+  </div>
+
+  <div class="tech-grid">
+    <div class="tech-chip"><span class="tech-chip-icon">🌐</span> HTML5</div>
+    <div class="tech-chip"><span class="tech-chip-icon">🎨</span> CSS3</div>
+    <div class="tech-chip"><span class="tech-chip-icon">⚡</span> JavaScript ES2025</div>
+    <div class="tech-chip"><span class="tech-chip-icon">🟢</span> Node.js</div>
+    <div class="tech-chip"><span class="tech-chip-icon">🚂</span> Express.js</div>
+    <div class="tech-chip"><span class="tech-chip-icon">🐘</span> PostgreSQL</div>
+    <div class="tech-chip"><span class="tech-chip-icon">🐬</span> MySQL</div>
+    <div class="tech-chip"><span class="tech-chip-icon">🔥</span> Firebase RT DB</div>
+    <div class="tech-chip"><span class="tech-chip-icon">🔐</span> Firebase Auth</div>
+    <div class="tech-chip"><span class="tech-chip-icon">📱</span> PWA</div>
+    <div class="tech-chip"><span class="tech-chip-icon">☁️</span> Cloud Storage</div>
+    <div class="tech-chip"><span class="tech-chip-icon">📡</span> WebSockets</div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════ CTA ═══════════════════════════════ -->
+<section class="cta-section">
+  <div class="section-badge" style="background:rgba(255,255,255,.15); border-color:rgba(255,255,255,.25); color:white; margin-bottom:20px;">🚀 Siap untuk mulai?</div>
+  <h2 class="cta-title">Mulai Kelola Kelas Anda<br>dengan HTML ABSENSI</h2>
+  <p class="cta-sub">Gratis selamanya untuk 1 sekolah dan 3 kelas. Upgrade kapan saja.</p>
+  <div class="cta-buttons">
+    <button class="btn-primary" style="font-size:15px; padding:15px 36px;" onclick="showAuthModal('signup')">🎓 Daftar Gratis Sekarang</button>
+    <button class="btn-secondary" style="font-size:15px; padding:15px 36px;">📖 Lihat Dokumentasi</button>
+  </div>
+  <p style="margin-top:24px; font-size:13px; color:rgba(255,255,255,.4);">✅ Tidak perlu kartu kredit &nbsp;•&nbsp; ✅ Setup dalam 5 menit &nbsp;•&nbsp; ✅ Support 24/7</p>
+</section>
+
+<footer style="background:#0f172a; padding:32px 72px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:16px;">
+  <div>
+    <div style="font-size:16px; font-weight:900; color:white; letter-spacing:1px;">HTML ABSENSI</div>
+    <div style="font-size:12px; color:rgba(255,255,255,.35);">© 2026 · Sistem Absensi & Manajemen Kelas</div>
+  </div>
+  <div style="display:flex; gap:24px; font-size:12px; color:rgba(255,255,255,.4);">
+    <span style="cursor:pointer;">Privacy</span>
+    <span style="cursor:pointer;">Terms</span>
+    <span style="cursor:pointer;">Contact</span>
+    <span style="cursor:pointer;">Docs</span>
+  </div>
+</footer>
+
+<script>
+// ── Mini Charts in MacBook ──
+(function() {
+  const attCtx = document.getElementById('miniAttChart');
+  if(attCtx) {
+    new Chart(attCtx, {
+      type:'line',
+      data:{
+        labels:['Sen','Sel','Rab','Kam','Jum','Sab','Min'],
+        datasets:[{
+          data:[92,95,88,96,94,91,97],
+          borderColor:'#3b82f6',
+          borderWidth:1.5,
+          tension:0.4,
+          fill:true,
+          backgroundColor:'rgba(59,130,246,.08)',
+          pointRadius:2,
+          pointBackgroundColor:'#3b82f6'
+        }]
+      },
+      options:{
+        responsive:true, maintainAspectRatio:false,
+        plugins:{legend:{display:false}},
+        scales:{
+          x:{display:false},
+          y:{display:false, min:80, max:100}
+        }
+      }
+    });
+  }
+
+  const xpCtx = document.getElementById('miniXPChart');
+  if(xpCtx) {
+    new Chart(xpCtx, {
+      type:'bar',
+      data:{
+        labels:['Sen','Sel','Rab','Kam','Jum','Sab'],
+        datasets:[{
+          data:[1200,1800,1400,2100,1900,2400],
+          backgroundColor:'rgba(99,102,241,.7)',
+          borderRadius:3,
+          borderSkipped:false
+        }]
+      },
+      options:{
+        responsive:true, maintainAspectRatio:false,
+        plugins:{legend:{display:false}},
+        scales:{x:{display:false}, y:{display:false}}
+      }
+    });
+  }
+})();
+
+// ── Main Analytics Charts ──
+window.addEventListener('load', function() {
+  // Attendance Line Chart
+  const attChart = document.getElementById('attendanceChart');
+  if(attChart) {
+    new Chart(attChart, {
+      type:'line',
+      data:{
+        labels:['Jan','Feb','Mar','Apr','Mei','Jun'],
+        datasets:[{
+          label:'Kehadiran (%)',
+          data:[88, 91, 89, 93, 92, 94],
+          borderColor:'#2563eb',
+          backgroundColor:'rgba(37,99,235,.08)',
+          borderWidth:2, tension:0.4, fill:true,
+          pointBackgroundColor:'#2563eb', pointRadius:4
+        },{
+          label:'Target (%)',
+          data:[90,90,90,90,90,90],
+          borderColor:'#f59e0b',
+          borderDash:[6,4],
+          borderWidth:1.5,
+          pointRadius:0, fill:false
+        }]
+      },
+      options:{
+        responsive:true, maintainAspectRatio:false,
+        plugins:{
+          legend:{display:true, position:'top', labels:{font:{size:11}, boxWidth:14, usePointStyle:true}}
+        },
+        scales:{
+          y:{min:80, max:100, grid:{color:'rgba(0,0,0,.04)'}, ticks:{font:{size:11}, callback:v=>v+'%'}},
+          x:{grid:{display:false}, ticks:{font:{size:11}}}
+        }
+      }
+    });
+  }
+
+  // XP Donut
+  const donut = document.getElementById('xpDonut');
+  if(donut) {
+    new Chart(donut, {
+      type:'doughnut',
+      data:{
+        labels:['Amatir','Ok Lah','Lumayan Pintar','Pintar','Jenius!','Peak!!!'],
+        datasets:[{
+          data:[45, 72, 89, 67, 43, 31],
+          backgroundColor:['#e5e7eb','#fde68a','#93c5fd','#60a5fa','#6366f1','#a21caf'],
+          borderWidth:0, hoverOffset:6
+        }]
+      },
+      options:{
+        responsive:true, maintainAspectRatio:false, cutout:'62%',
+        plugins:{
+          legend:{position:'right', labels:{font:{size:10}, boxWidth:12, usePointStyle:true, pointStyle:'circle'}}
+        }
+      }
+    });
+  }
+
+  // XP Bar
+  const barChart = document.getElementById('xpBarChart');
+  if(barChart) {
+    new Chart(barChart, {
+      type:'bar',
+      data:{
+        labels:['XII IPA 1','XII IPA 2','XII IPS 1','XI IPA 1','XI IPS 2','X IPA 3'],
+        datasets:[{
+          label:'Total XP',
+          data:[12400, 14800, 9800, 8600, 7200, 5400],
+          backgroundColor:['#3b82f6','#6366f1','#8b5cf6','#ec4899','#f59e0b','#10b981'],
+          borderRadius:6, borderSkipped:false
+        }]
+      },
+      options:{
+        responsive:true, maintainAspectRatio:false,
+        plugins:{legend:{display:false}},
+        scales:{
+          y:{grid:{color:'rgba(0,0,0,.04)'}, ticks:{font:{size:11}, callback:v=>v>=1000?(v/1000).toFixed(1)+'K':v}},
+          x:{grid:{display:false}, ticks:{font:{size:10}}}
+        }
+      }
+    });
+  }
+});
+
+// ── Heatmap ──
+(function() {
+  const rows = ['row-1','row-2','row-3','row-4','row-5'];
+  const levels = [0,1,2,3,4];
+  rows.forEach(id => {
+    const el = document.getElementById('heatmap-' + id);
+    if(!el) return;
+    for(let i=0; i<20; i++) {
+      const v = Math.random();
+      const l = v < .15 ? 0 : v < .35 ? 1 : v < .55 ? 2 : v < .75 ? 3 : 4;
+      const cell = document.createElement('div');
+      cell.className = 'heatmap-cell l' + l;
+      cell.title = (l * 25) + '% kehadiran';
+      el.appendChild(cell);
+    }
+  });
+})();
+
+// ── Class tabs ──
+document.querySelectorAll('.class-tab').forEach(tab => {
+  tab.addEventListener('click', function() {
+    document.querySelectorAll('.class-tab').forEach(t => t.classList.remove('active'));
+    this.classList.add('active');
+  });
+});
+
+// ── Filter chips ──
+document.querySelectorAll('.filter-chip').forEach(chip => {
+  chip.addEventListener('click', function() {
+    document.querySelectorAll('.filter-chip').forEach(c => c.classList.remove('active'));
+    this.classList.add('active');
+  });
+});
+
+// ── Period buttons ──
+document.querySelectorAll('.period-btn').forEach(btn => {
+  btn.addEventListener('click', function() {
+    this.closest('.chart-period-btns').querySelectorAll('.period-btn').forEach(b => b.classList.remove('active'));
+    this.classList.add('active');
+  });
+});
+
+// ── Sidebar ──
+document.querySelectorAll('.sidebar-item').forEach(item => {
+  item.addEventListener('click', function() {
+    document.querySelectorAll('.sidebar-item').forEach(i => i.classList.remove('active'));
+    this.classList.add('active');
+  });
+});
+</script>
+</body>
+</html>
